@@ -1,0 +1,55 @@
+/// Public contracts for `skybleed` v1 verified Plan Caching and zero-planner-call replay.
+namespace skybleed
+
+/// One step inside a cached, replayable visual plan.
+@derive(std.Json, std.Eq, std.Show)
+pub enum PlanStep {
+    Single {
+        step_id: str
+        referent: str
+        action: Action
+        expect: str
+        risk: RiskTier = .Safe
+        ignore_rects: Vec<Rect> = []
+    }
+    Batch {
+        step_id: str
+        steps: Vec<BatchStep>
+        expect: str
+        risk: RiskTier = .Safe
+        ignore_rects: Vec<Rect> = []
+    }
+}
+
+/// A verified, inspectable sequence of micro-steps compiled from JSONL traces or authored directly,
+/// replayed with zero upstream planner calls.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CachedPlan {
+    pub schema_version: u32 = 1
+    pub name: str
+    pub steps: Vec<PlanStep>
+    pub done_claim: Option<str> = .None
+    pub done_evidence_box: Option<str> = .None
+}
+
+/// Per-step outcome recorded during `replay_plan()`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReplayStepReport {
+    pub index: u64
+    pub step_id: str
+    pub outcome: Outcome
+}
+
+/// Summary of replaying a `CachedPlan` against a live `argos` window.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReplayResult {
+    pub completed: bool
+    pub executed_steps: u64
+    pub total_steps: u64
+    pub failed_at: Option<u64>
+    pub step_reports: Vec<ReplayStepReport>
+    pub done: Option<DoneResult>
+    pub total_decider_calls: u32
+    pub total_cost_usd: f64
+    pub elapsed_ms: u64
+}

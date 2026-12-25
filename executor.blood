@@ -15,11 +15,21 @@ priv const LOOP_RING: u64 = 16
 /// Least `box` confidence on `d1.3` that is worth a second look by `d1.3-ultra`.
 priv const ESCALATE_FROM: f64 = 0.50
 
+/// Most steps in a batch.
+priv const MAX_BATCH_STEPS: u64 = 8
+
+/// Least `found` and `confidence` of a `box` that counts as evidence.
+priv const EVIDENCE_FOUND_MIN: f64 = 0.85
+priv const EVIDENCE_CONF_MIN: f64 = 0.70
+
 /// Least `found` of a `text` answer that counts as evidence.
 priv const TEXT_FOUND_MIN: f64 = 0.50
 
-/// Longest quiet window between the click that focuses a field and the text.
-priv const FOCUS_QUIET_MS: u64 = 100
+/// Safety margin around a grounded target box when checking if off-target damage invalidates it.
+priv const STALE_TARGET_MARGIN: i32 = 16
+
+/// Maximum fraction (1 / DENOM = 2%) of window area allowed to change during grounding without invalidating.
+priv const STALE_MAX_DIRTY_DENOM: u64 = 50
 
 /// What a task has used of its budget, and the last steps it took.
 @derive(std.Eq, std.Show)
@@ -28,6 +38,7 @@ pub struct ExecutorState {
     pub budget: Budget
     pub steps_used: u32 = 0
     pub decider_calls_used: u32 = 0
+    pub cost_usd_used: f64 = 0.0
     /// When the wall-clock budget began, on the monotonic clock.
     pub started_ms: u64
     /// Oldest first.
@@ -56,7 +67,18 @@ priv fn ExecutorState.decide(mut s: ExecutorState, req: DecideRequest) -> Decide
 {
     s.check_calls()?
     s.decider_calls_used += 1
-    Decider.decide(req) catch { e => fail .Decider { err: e } }
+    let reply = Decider.decide(req) catch { e => fail .Decider { err: e } }
+    s.cost_usd_used += reply.cost_usd
+    reply
+}
+
+/// Fails unless the budget has room for another step, and counts it.
+priv fn ExecutorState.begin_step(mut s: ExecutorState) needs { std.sys.Clock } fails { SkybleedError } {
+    if s.steps_used >= s.budget.max_steps {
+        fail .BudgetExhausted { detail: "all ${s.budget.max_steps} steps are used" }
+    }
+    s.check_calls()?
+    s.steps_used += 1
 }
 
 /// Remembers `key`, and returns whether one of the last 16 steps had the same.
@@ -261,41 +283,117 @@ priv fn trigger_name(trigger: HandoffTrigger) -> str {
 
 // Acting.
 
-/// The action in words for the model and for people. Text to redact stays out of it.
-priv fn describe_action(req: ActRequest) -> str {
-    let what = match req.action {
+/// The action in words for the model and for people. The text to type stays out of it: the model answers questions about
+/// text from the words it is given before it looks at the pixels.
+priv fn describe_action(action: Action, referent: str) -> str {
+    let what = match action {
         .Click { button, clicks } => if clicks == 1 { "${button} click" } else { "$clicks ${button} clicks" }
         .DoubleClick { button } => "${button} double click"
         .Move => "move the pointer"
         .Scroll { dx, dy } => "scroll by $dx, $dy"
         .Type { redact: true, .. } => "type a secret"
-        .Type { text, .. } => "type ${std.json.encode(text)}"
+        .Type { .. } => "type a text"
         .Key { key, mods } => {
             let chord = mods.clone()
             chord.push(key.clone())
             "press ${std.text.join(chord, "+")}"
         }
     }
-    if req.referent.is_empty() { what } else { "$what on ${req.referent}" }
+    if referent.is_empty() { what } else { "$what on $referent" }
 }
 
-priv fn check_act_request(req: ActRequest) fails { SkybleedError } {
-    if req.expect.trim().is_empty() {
+/// The action as a trace may keep it.
+priv fn without_secret(action: Action) -> Action {
+    if action is .Type { redact: true, .. } { .Type { text: "", redact: true } } else { action.clone() }
+}
+
+priv fn check_expect(expect: str) fails { SkybleedError } {
+    if expect.trim().is_empty() {
         fail .InvalidInput { detail: "'expect' is empty, so nothing could be verified" }
     }
-    if req.action is .Click { .. } | .DoubleClick { .. } | .Move | .Scroll { .. } && req.referent.trim().is_empty() {
+}
+
+priv fn check_aim(action: Action, referent: str) fails { SkybleedError } {
+    if action is .Click { .. } | .DoubleClick { .. } | .Move | .Scroll { .. } && referent.trim().is_empty() {
         fail .InvalidInput { detail: "a pointer action needs a 'referent'" }
     }
 }
 
-/// The record of a step of which nothing is known yet.
-priv fn blank_trace(req: ActRequest) -> ActTrace needs { std.sys.Clock } {
-    ActTrace {
-        timestamp_ms: std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64(),
+/// Something to find in the window before the input.
+priv struct Target {
+    /// The name of its question.
+    name: str
+    referent: str
+}
+
+/// What [[act]] and [[act_batch]] have in common: all of a step but its input.
+priv struct Intent {
+    win_id: u64
+    step_id: str
+    /// The input in words, without any text to type.
+    what: str
+    targets: Vec<Target>
+    expect: str
+    /// A text that its field must show afterwards.
+    typed: Option<str>
+    risk: RiskTier
+    ignore_rects: Vec<Rect>
+    quiet_ms: u64
+    idle_timeout_ms: u64
+    request_handoff_on_block: bool
+}
+
+priv fn act_intent(req: ActRequest) -> Intent {
+    Intent {
         win_id: req.win_id,
         step_id: req.step_id.clone(),
-        referent: req.referent.clone(),
+        what: describe_action(req.action, req.referent),
+        targets: if req.referent.is_empty() { [] } else { [Target { name: "target_box", referent: req.referent.clone() }] },
+        expect: req.expect.clone(),
+        typed: match req.action {
+            .Type { text, redact: false } => .Some(text.clone())
+            _ => .None
+        },
         risk: req.risk,
+        ignore_rects: req.ignore_rects.clone(),
+        quiet_ms: req.quiet_ms,
+        idle_timeout_ms: req.idle_timeout_ms,
+        request_handoff_on_block: req.request_handoff_on_block,
+    }
+}
+
+priv fn batch_intent(req: ActBatchRequest) -> Intent {
+    let targets: Vec<Target> = []
+    for i in 0..req.steps.len() {
+        if !req.steps[i].referent.is_empty() {
+            targets.push(Target { name: "target_$i", referent: req.steps[i].referent.clone() })
+        }
+    }
+    Intent {
+        win_id: req.win_id,
+        step_id: req.step_id.clone(),
+        what: std.text.join([describe_action(s.action, s.referent) for s in req.steps], ", then "),
+        targets,
+        expect: req.expect.clone(),
+        typed: .None,
+        risk: req.risk,
+        ignore_rects: req.ignore_rects.clone(),
+        quiet_ms: req.quiet_ms,
+        idle_timeout_ms: req.idle_timeout_ms,
+        request_handoff_on_block: req.request_handoff_on_block,
+    }
+}
+
+/// The record of a step of which nothing is known yet.
+priv fn blank_trace(intent: Intent, action: Option<Action>) -> ActTrace needs { std.sys.Clock } {
+    ActTrace {
+        timestamp_ms: std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64(),
+        win_id: intent.win_id,
+        step_id: intent.step_id.clone(),
+        referent: std.text.join([t.referent.clone() for t in intent.targets], "; "),
+        action: action.clone(),
+        expect: intent.expect.clone(),
+        risk: intent.risk,
         pre_seq: 0,
         post_seq: 0,
         pre_tile_hash: "",
@@ -334,21 +432,276 @@ pub fn act(mut state: ExecutorState, req: ActRequest) -> (Outcome, ActTrace)
     needs { ArgosTransport, Decider, std.sys.Clock }
     fails { SkybleedError }
 {
-    check_act_request(req)?
-    if state.steps_used >= state.budget.max_steps {
-        fail .BudgetExhausted { detail: "all ${state.budget.max_steps} steps are used" }
-    }
-    state.check_calls()?
-    state.steps_used += 1
+    check_expect(req.expect)?
+    check_aim(req.action, req.referent)?
+    state.begin_step()?
     let started_ms = monotonic_ms()
-    let trace = blank_trace(req)
-    let outcome = take_step(mut state, req, mut trace)?
+    let intent = act_intent(req)
+    let trace = blank_trace(intent, .Some(without_secret(req.action)))
+    let outcome = take_step(mut state, req, intent, mut trace)?
     trace.elapsed_ms = monotonic_ms().saturating_sub(started_ms)
     trace.outcome = outcome.clone()
     (outcome, trace)
 }
 
-/// Where the referent is.
+priv fn take_step(mut state: ExecutorState, req: ActRequest, intent: Intent, mut trace: ActTrace) -> Outcome
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    let view = match move look(mut state, intent, mut trace)? {
+        .Stop { outcome, .. } => return outcome
+        .Go { view } => move view
+    }
+    let pre_seq = view.frame.damage_seq
+    let applied = apply_action(req, view.targets.get_cloned(0), pre_seq)?
+    let (final_outcome, settle_seq) = match applied {
+        .Stale { expected_seq, actual_seq } => {
+            if stale_target_clear(intent, view, expected_seq, actual_seq)? is .Some(fresh_seq) {
+                (apply_action(req, view.targets.get_cloned(0), fresh_seq)?, fresh_seq)
+            } else {
+                (InputApplyOutcome.Stale { expected_seq, actual_seq }, pre_seq)
+            }
+        }
+        other => (other, pre_seq)
+    }
+    match final_outcome {
+        .Applied => {
+            view.frame.damage_seq = settle_seq
+            settle(mut state, intent, view, mut trace)?
+        }
+        .Stale { expected_seq, actual_seq } => .Stale { expected_seq, actual_seq }
+        .HumanLocked => human_locked(pre_seq)
+    }
+}
+
+/// Checks whether damage between `expected_seq` and `actual_seq` is purely benign off-target noise
+/// (such as a blinking text caret or no-op compositor repaint): disjoint from every grounded target
+/// box (+16px safety margin) and covering at most 2% of the window area.
+///
+/// Fast path uses `damage_rects`. When a client (such as Chromium in `wl_shm` mode) reports a coarse
+/// full-viewport damage rect for tiny or no-op changes, falls back to an exact pixel diff against the
+/// current memfd frame so genuine target/layout changes still return `Stale`.
+priv fn stale_target_clear(intent: Intent, view: View, expected_seq: u64, actual_seq: u64) -> Option<u64>
+    needs { ArgosTransport }
+    fails { SkybleedError }
+{
+    let dmg = ArgosTransport.damage_rects(intent.win_id, expected_seq) catch { e => fail argos_failed(e) }
+    if dmg.seq >= actual_seq && !dmg.overflowed && damage_rects_clear(intent, view, dmg.rects) {
+        return .Some(dmg.seq)
+    }
+    stale_pixels_clear(intent, view, actual_seq)?
+}
+
+priv fn damage_rects_clear(intent: Intent, view: View, rects: Vec<Rect>) -> bool {
+    let win_area = view.frame.width.to_u64() * view.frame.height.to_u64()
+    if win_area == 0 {
+        return false
+    }
+    let dirty_area: u64 = 0
+    for r in rects {
+        if intent.ignore_rects.find_index({ m => m.holds(r) }) is .Some(_) {
+            continue
+        }
+        if view.targets.is_empty() {
+            return false
+        }
+        for t in view.targets {
+            if r.meets(padded_target_rect(t.rect, view.frame)) {
+                return false
+            }
+        }
+        dirty_area += r.width.to_u64() * r.height.to_u64()
+    }
+    dirty_area * STALE_MAX_DIRTY_DENOM <= win_area
+}
+
+priv fn stale_pixels_clear(intent: Intent, view: View, actual_seq: u64) -> Option<u64>
+    needs { ArgosTransport }
+    fails { SkybleedError }
+{
+    let fresh = capture(intent.win_id)?
+    if fresh.damage_seq < actual_seq
+        || fresh.width != view.frame.width
+        || fresh.height != view.frame.height
+        || fresh.origin_x != view.frame.origin_x
+        || fresh.origin_y != view.frame.origin_y
+    {
+        return .None
+    }
+    let w = view.frame.width.to_u64()
+    let h = view.frame.height.to_u64()
+    let win_area = w * h
+    if win_area == 0 {
+        return .None
+    }
+    let target_rects = [padded_target_rect(t.rect, view.frame) for t in view.targets]
+    let a = view.frame.rgba
+    let b = fresh.rgba
+    let dirty_pixels: u64 = 0
+    for row in 0..h {
+        let row_off = row * w * 4
+        let wy = view.frame.origin_y.to_i64() + row.to_i64()
+        for col in 0..w {
+            let at = row_off + col * 4
+            if a[at] == b[at] && a[at + 1] == b[at + 1] && a[at + 2] == b[at + 2] && a[at + 3] == b[at + 3] {
+                continue
+            }
+            let wx = view.frame.origin_x.to_i64() + col.to_i64()
+            if intent.ignore_rects.find_index({ m => m.contains(wx, wy) }) is .Some(_) {
+                continue
+            }
+            if target_rects.is_empty() {
+                return .None
+            }
+            for tr in target_rects {
+                if tr.contains(wx, wy) {
+                    return .None
+                }
+            }
+            dirty_pixels += 1
+            if dirty_pixels * STALE_MAX_DIRTY_DENOM > win_area {
+                return .None
+            }
+        }
+    }
+    .Some(fresh.damage_seq)
+}
+
+priv fn padded_target_rect(b: NormBox, frame: RawFrame) -> Rect {
+    let w = frame.width.to_f64()
+    let h = frame.height.to_f64()
+    let x1 = frame.origin_x + std.f64.floor(b.left * w).to_i32() - STALE_TARGET_MARGIN
+    let y1 = frame.origin_y + std.f64.floor(b.top * h).to_i32() - STALE_TARGET_MARGIN
+    let x2 = frame.origin_x + std.f64.ceil(b.right * w).to_i32() + STALE_TARGET_MARGIN
+    let y2 = frame.origin_y + std.f64.ceil(b.bottom * h).to_i32() + STALE_TARGET_MARGIN
+    Rect {
+        x: x1,
+        y: y1,
+        width: std.num.max(x2 - x1, 0).to_u32(),
+        height: std.num.max(y2 - y1, 0).to_u32(),
+    }
+}
+
+/// Takes up to 8 actions as one verified step: finds all their referents in one decision, applies the actions in order
+/// unless the window changed meanwhile, and has `req.expect` verified once. Fails as [[act]] does.
+///
+/// `applied_count` counts input events, of which a text for a referent takes two: the click for the focus, and the text.
+pub fn act_batch(mut state: ExecutorState, req: ActBatchRequest) -> ActBatchResult
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    traced_batch(mut state, req)?.0
+}
+
+/// [[act_batch]] with its record, which names no `action`. Of its targets the record keeps the least certain one.
+priv fn traced_batch(mut state: ExecutorState, req: ActBatchRequest) -> (ActBatchResult, ActTrace)
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    if req.steps.is_empty() || req.steps.len() > MAX_BATCH_STEPS {
+        fail .InvalidInput { detail: "a batch takes from 1 to $MAX_BATCH_STEPS steps, got ${req.steps.len()}" }
+    }
+    check_expect(req.expect)?
+    for step in req.steps {
+        check_aim(step.action, step.referent)?
+    }
+    state.begin_step()?
+    let started_ms = monotonic_ms()
+    let intent = batch_intent(req)
+    let trace = blank_trace(intent, .None)
+    let done = take_batch(mut state, req, intent, mut trace)?
+    trace.elapsed_ms = monotonic_ms().saturating_sub(started_ms)
+    trace.outcome = done.outcome.clone()
+    let result = ActBatchResult {
+        outcome: done.outcome.clone(),
+        grounded_count: done.grounded,
+        applied_count: done.applied,
+        decider_calls: trace.decider_calls,
+        total_tokens: trace.total_tokens,
+        total_cost_usd: trace.total_cost_usd,
+        elapsed_ms: trace.elapsed_ms,
+    }
+    (result, trace)
+}
+
+/// What a batch came to.
+priv struct BatchDone {
+    outcome: Outcome
+    grounded: u64
+    applied: u64
+}
+
+priv fn take_batch(mut state: ExecutorState, req: ActBatchRequest, intent: Intent, mut trace: ActTrace) -> BatchDone
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    let view = match move look(mut state, intent, mut trace)? {
+        .Stop { outcome, grounded, .. } => return BatchDone { outcome, grounded, applied: 0 }
+        .Go { view } => move view
+    }
+    let grounded = view.targets.len()
+    let pre_seq = view.frame.damage_seq
+    let events = batch_events(req.steps, view.targets, pre_seq)?
+    let sent = ArgosTransport.input_batch(req.win_id, events, true) catch { e => fail argos_failed(e) }
+    let (final_sent, settle_seq) = match sent {
+        .Stale { applied: 0, expected_seq, actual_seq, .. } => {
+            if stale_target_clear(intent, view, expected_seq, actual_seq)? is .Some(fresh_seq) {
+                let fresh_events = batch_events(req.steps, view.targets, fresh_seq)?
+                let retry = ArgosTransport.input_batch(req.win_id, fresh_events, true) catch { e => fail argos_failed(e) }
+                (retry, fresh_seq)
+            } else {
+                (sent, pre_seq)
+            }
+        }
+        other => (other, pre_seq)
+    }
+    match final_sent {
+        .Applied { applied, .. } => {
+            view.frame.damage_seq = settle_seq
+            BatchDone { outcome: settle(mut state, intent, view, mut trace)?, grounded, applied }
+        }
+        .Stale { applied, expected_seq, actual_seq, .. } => BatchDone {
+            outcome: .Stale { expected_seq, actual_seq }, grounded, applied,
+        }
+        .HumanLocked => BatchDone { outcome: human_locked(pre_seq), grounded, applied: 0 }
+    }
+}
+
+/// The input of `steps`, whose referents are at `targets`. Only the first event tells the `seq` of the window it is meant for:
+/// argos applies a batch at one go, and no client draws in between.
+priv fn batch_events(steps: Vec<BatchStep>, targets: Vec<Grounded>, seq: u64) -> Vec<BatchInput> fails { SkybleedError } {
+    let events: Vec<BatchInput> = []
+    let aimed: u64 = 0
+    for step in steps {
+        let expect_seq: Option<u64> = if events.is_empty() { .Some(seq) } else { .None }
+        let target: Option<Grounded> = if step.referent.is_empty() {
+            .None
+        } else {
+            aimed += 1
+            targets.get_cloned(aimed - 1)
+        }
+        match (step.action, target) {
+            (.Click { button, clicks }, .Some(t)) => {
+                events.push(.Click { x: t.x, y: t.y, button: button.clone(), clicks, expect_seq })
+            }
+            (.DoubleClick { button }, .Some(t)) => {
+                events.push(.Click { x: t.x, y: t.y, button: button.clone(), clicks: 2, expect_seq })
+            }
+            (.Move, .Some(t)) => events.push(.Move { x: t.x, y: t.y, expect_seq })
+            (.Scroll { dx, dy }, .Some(t)) => events.push(.Scroll { x: t.x, y: t.y, dx, dy, expect_seq })
+            (.Type { text, redact }, .Some(t)) => {
+                events.push(.Click { x: t.x, y: t.y, expect_seq })
+                events.push(.Type { text: text.clone(), redact })
+            }
+            (.Type { text, redact }, .None) => events.push(.Type { text: text.clone(), redact, expect_seq })
+            (.Key { key, mods }, _) => events.push(.Key { key: key.clone(), mods: mods.clone(), expect_seq })
+            (_, .None) => fail .InvalidInput { detail: "a pointer action without a target" }
+        }
+    }
+    events
+}
+
+/// Where a referent is.
 @derive(Copy)
 priv struct Grounded {
     rect: NormBox
@@ -357,110 +710,67 @@ priv struct Grounded {
     y: f64
 }
 
-/// What the look before the action led to.
+/// The window as it was when the input was decided on.
+priv struct View {
+    frame: RawFrame
+    png: ImageBlob
+    /// In the order of [[Intent]]'s targets.
+    targets: Vec<Grounded>
+}
+
+/// What the look before the input led to.
+priv enum Look {
+    Go { targets: Vec<Grounded> }
+    Stop {
+        outcome: Outcome
+        /// How many targets were found for sure.
+        grounded: u64
+        /// Whether a stronger model may find a target for sure.
+        unsure: bool
+    }
+}
+
 priv enum Ready {
-    /// `.None` for keys and text that go to what has the focus.
-    Go { target: Option<Grounded> }
-    Stop { outcome: Outcome }
+    Go { view: View }
+    Stop { outcome: Outcome, grounded: u64 }
 }
 
-priv fn take_step(mut state: ExecutorState, req: ActRequest, mut trace: ActTrace) -> Outcome
+/// Captures the window, checks that nothing is in the way and finds the targets, in one decision. When `d1.3` is unsure of
+/// a target of a `Safe` step, `d1.3-ultra` looks at the same frame.
+priv fn look(mut state: ExecutorState, intent: Intent, mut trace: ActTrace) -> Ready
     needs { ArgosTransport, Decider, std.sys.Clock }
     fails { SkybleedError }
 {
-    let before = capture(req.win_id)?
-    let pre_seq = before.damage_seq
-    trace.pre_seq = pre_seq
-    trace.post_seq = pre_seq
-    trace.pre_tile_hash = masked_tile_hash(before, req.ignore_rects)
+    let frame = capture(intent.win_id)?
+    trace.pre_seq = frame.damage_seq
+    trace.post_seq = frame.damage_seq
+    trace.pre_tile_hash = masked_tile_hash(frame, intent.ignore_rects)
     trace.post_tile_hash = trace.pre_tile_hash.clone()
-    let before_png = png_of(before)?
+    let png = png_of(frame)?
 
-    let target = match move look_before(mut state, req, before, before_png, mut trace)? {
-        .Stop { outcome } => return outcome
-        .Go { target } => target
+    let first: ModelTier = if intent.risk is .Commit { .Ultra } else { .Small }
+    let seen = look_with(first, mut state, intent, frame, png, mut trace)?
+    if first is .Small && seen is .Stop { unsure: true, .. } {
+        seen = look_with(.Ultra, mut state, intent, frame, png, mut trace)?
     }
-    // An action that could not be verified is not taken.
-    state.check_calls()?
-
-    match apply_action(req, target, pre_seq)? {
-        .Applied => ()
-        .Stale { expected_seq, actual_seq } => return .Stale { expected_seq, actual_seq }
-        .HumanLocked => return .Blocked {
-            seq: pre_seq,
-            trigger: .Permission,
-            handoff_requested: false,
-            confidence: 1.0,
-            detail: "human control locked",
+    match seen {
+        .Stop { outcome, grounded, .. } => .Stop { outcome: outcome.clone(), grounded }
+        .Go { targets } => {
+            // Input that could not be verified is not sent.
+            state.check_calls()?
+            .Go { view: View { frame: move frame, png: move png, targets: targets.clone() } }
         }
     }
-
-    let idle = ArgosTransport.wait_idle(req.win_id, req.quiet_ms, req.idle_timeout_ms, req.ignore_rects) catch {
-        e => fail argos_failed(e)
-    }
-    let damage = ArgosTransport.damage_rects(req.win_id, pre_seq) catch { e => fail argos_failed(e) }
-    let after = capture(req.win_id)?
-    trace.post_seq = after.damage_seq
-    trace.post_tile_hash = masked_tile_hash(after, req.ignore_rects)
-    trace.damage_rect_count = damage.rects.len()
-
-    let same_pixels = trace.post_tile_hash == trace.pre_tile_hash
-    if after.damage_seq == pre_seq || (same_pixels && !damage.outside(req.ignore_rects)) {
-        return .NoEffect { seq: after.damage_seq, reason: "zero damage after action" }
-    }
-    let key = LoopKey {
-        pre_tile_hash: trace.pre_tile_hash.clone(),
-        step_id: req.step_id.clone(),
-        qbox: match target {
-            .Some(t) => quantise_box(t.rect, before.width, before.height)
-            .None => QuantisedBox { left_q: 0, top_q: 0, right_q: 0, bottom_q: 0 }
-        },
-        post_tile_hash: trace.post_tile_hash.clone(),
-    }
-    if state.check_and_record_loop(key) {
-        fail .LoopDetected { step_id: req.step_id.clone() }
-    }
-    verify_effect(mut state, req, [before_png, png_of(after)?], after.damage_seq, idle.idle, mut trace)?
-}
-
-/// Whether anything was damaged that `ignore_rects` do not cover.
-priv fn DamageSince.outside(d: DamageSince, ignore_rects: Vec<Rect>) -> bool {
-    for damaged in d.rects {
-        if ignore_rects.find_index({ r => r.holds(damaged) }) is .None {
-            return true
-        }
-    }
-    false
-}
-
-/// Checks that nothing is in the way and finds the referent, in one decision. When `d1.3` is unsure of a `Safe` target,
-/// `d1.3-ultra` looks at the same frame.
-priv fn look_before(mut state: ExecutorState, req: ActRequest, frame: RawFrame, png: ImageBlob, mut trace: ActTrace) -> Ready
-    needs { ArgosTransport, Decider, std.sys.Clock }
-    fails { SkybleedError }
-{
-    let first: ModelTier = if req.risk is .Commit { .Ultra } else { .Small }
-    let ready = look_with(first, mut state, req, frame, png, mut trace)?
-    let unsure = first is .Small
-        && !req.referent.is_empty()
-        && trace.box_found >= state.thresholds.box_found_min
-        && trace.box_confidence >= ESCALATE_FROM
-        && trace.box_confidence < state.thresholds.box_conf_safe
-    // Only an unsure target is worth a second look: what stands in the way does so for either model.
-    if unsure && ready is .Stop { outcome: .NoEffect { .. } } {
-        return look_with(.Ultra, mut state, req, frame, png, mut trace)?
-    }
-    ready
 }
 
 priv fn look_with(
     model: ModelTier,
     mut state: ExecutorState,
-    req: ActRequest,
+    intent: Intent,
     frame: RawFrame,
     png: ImageBlob,
     mut trace: ActTrace,
-) -> Ready
+) -> Look
     needs { ArgosTransport, Decider, std.sys.Clock }
     fails { SkybleedError }
 {
@@ -469,13 +779,12 @@ priv fn look_with(
         ask_noul("still_loading", "Is the page showing a loading spinner or skeleton placeholder?"),
         handoff_question(),
     ]
-    let aims = !req.referent.is_empty()
-    if aims {
-        questions.push(NamedQuestion { name: "target_box", question: .Box { instructions: req.referent.clone() } })
+    for target in intent.targets {
+        questions.push(NamedQuestion { name: target.name.clone(), question: .Box { instructions: target.referent.clone() } })
     }
     let reply = state.decide(DecideRequest {
         model,
-        state: "A ${frame.width}x${frame.height} application window. The next action is: ${describe_action(req)}.",
+        state: "A ${frame.width}x${frame.height} application window. The next action is: ${intent.what}.",
         images: [png.clone()],
         questions,
     })?
@@ -488,53 +797,88 @@ priv fn look_with(
     trace.modal_prob = noul_answer(reply, "blocking_modal")?
     trace.loading_prob = noul_answer(reply, "still_loading")?
     if gate.closed(limits) {
-        let detail = "${trigger_name(gate.trigger)} needs a human before: ${describe_action(req)}"
-        return .Stop { outcome: block(req, seq, gate, detail)? }
+        let detail = "${trigger_name(gate.trigger)} needs a human before: ${intent.what}"
+        return .Stop { outcome: block(intent, seq, gate, detail)?, grounded: 0, unsure: false }
     }
     let modal = trace.modal_prob >= limits.modal_min
     if modal || trace.loading_prob >= limits.loading_min {
         let evidence = if modal { "a modal covers the window, nothing was done" } else { "the window is loading, nothing was done" }
-        return .Stop { outcome: .Unexpected { seq, modal_detected: modal, postcond_prob: 0.0, evidence } }
-    }
-    if !aims {
-        return .Go { target: .None }
+        return .Stop { outcome: .Unexpected { seq, modal_detected: modal, postcond_prob: 0.0, evidence }, grounded: 0, unsure: false }
     }
 
-    let .Box { rect, found, confidence } = find_answer(reply, "target_box")? else { fail wrong_answer("target_box") }
-    trace.grounded_box = rect
-    trace.box_found = found
-    trace.box_confidence = confidence
-    if rect is .None || found < limits.box_found_min {
-        return .Stop { outcome: .NoEffect { seq, reason: "referent not found" } }
-    }
-    match req.risk {
-        .Commit => if confidence < limits.box_conf_commit {
-            let detail = "not sure enough of the target to commit: ${describe_action(req)}"
-            return .Stop { outcome: block(req, seq, Gate { trigger: .Permission, confidence }, detail)? }
+    let conf_min = if intent.risk is .Commit { limits.box_conf_commit } else { limits.box_conf_safe }
+    let sure: Vec<Grounded> = []
+    let absent: Vec<str> = []
+    let doubtful: Vec<str> = []
+    let unsure = false
+    // The trace keeps the target with the least confidence.
+    let least = std.f64.INFINITY
+    for target in intent.targets {
+        let .Box { rect, found, confidence } = find_answer(reply, target.name)? else { fail wrong_answer(target.name) }
+        if confidence < least {
+            least = confidence
+            trace.grounded_box = rect
+            trace.box_found = found
+            trace.box_confidence = confidence
         }
-        .Safe => if confidence < limits.box_conf_safe {
-            return .Stop { outcome: .NoEffect { seq, reason: "low grounding confidence" } }
+        let here: Option<NormBox> = if found >= limits.box_found_min { rect } else { .None }
+        let .Some(b) = here else {
+            absent.push(target.referent.clone())
+            continue
         }
+        if confidence < conf_min {
+            doubtful.push(target.referent.clone())
+            unsure = unsure || confidence >= ESCALATE_FROM
+            continue
+        }
+        sure.push(Grounded {
+            rect: b,
+            x: (b.left + b.right) * 0.5 * frame.width.to_f64() + frame.origin_x.to_f64(),
+            y: (b.top + b.bottom) * 0.5 * frame.height.to_f64() + frame.origin_y.to_f64(),
+        })
     }
-    let .Some(b) = rect else { fail wrong_answer("target_box") }
-    let x = (b.left + b.right) * 0.5 * frame.width.to_f64() + frame.origin_x.to_f64()
-    let y = (b.top + b.bottom) * 0.5 * frame.height.to_f64() + frame.origin_y.to_f64()
-    trace.click_x = .Some(x)
-    trace.click_y = .Some(y)
-    .Go { target: .Some(Grounded { rect: b, x, y }) }
+    let grounded = sure.len()
+    if !absent.is_empty() {
+        return .Stop { outcome: .NoEffect { seq, reason: intent.about("referent not found", absent) }, grounded, unsure }
+    }
+    if !doubtful.is_empty() {
+        let outcome: Outcome = match intent.risk {
+            .Commit => {
+                let detail = intent.about("not sure enough of the target to commit: ${intent.what}", doubtful)
+                block(intent, seq, Gate { trigger: .Permission, confidence: trace.box_confidence }, detail)?
+            }
+            .Safe => .NoEffect { seq, reason: intent.about("low grounding confidence", doubtful) }
+        }
+        return .Stop { outcome, grounded, unsure }
+    }
+    if sure.len() == 1 {
+        trace.click_x = .Some(sure[0].x)
+        trace.click_y = .Some(sure[0].y)
+    }
+    .Go { targets: sure }
+}
+
+/// `said`, and of which `referents` when the step has several.
+priv fn Intent.about(intent: Intent, said: str, referents: Vec<str>) -> str {
+    if intent.targets.len() == 1 { said.clone() } else { "$said (${std.text.join(referents, "; ")})" }
 }
 
 /// Stops for a human, and calls one when the request says so.
-priv fn block(req: ActRequest, seq: u64, gate: Gate, detail: str) -> Outcome
+priv fn block(intent: Intent, seq: u64, gate: Gate, detail: str) -> Outcome
     needs { ArgosTransport }
     fails { SkybleedError }
 {
-    let handoff_requested = if req.request_handoff_on_block {
-        ArgosTransport.handoff_request(req.win_id, detail) catch { e => fail argos_failed(e) }
+    let handoff_requested = if intent.request_handoff_on_block {
+        ArgosTransport.handoff_request(intent.win_id, detail) catch { e => fail argos_failed(e) }
     } else {
         false
     }
     .Blocked { seq, trigger: gate.trigger, handoff_requested, confidence: gate.confidence, detail: detail.clone() }
+}
+
+/// A human has the window, so there is nobody to call.
+priv fn human_locked(seq: u64) -> Outcome {
+    .Blocked { seq, trigger: .Permission, handoff_requested: false, confidence: 1.0, detail: "human control locked" }
 }
 
 /// Applies the action to the window as it was at `seq`.
@@ -549,13 +893,15 @@ priv fn apply_action(req: ActRequest, target: Option<Grounded>, seq: u64) -> Inp
             (.Move, .Some(t)) => ArgosTransport.pointer_move(req.win_id, t.x, t.y, seq)?
             (.Scroll { dx, dy }, .Some(t)) => ArgosTransport.pointer_scroll(req.win_id, t.x, t.y, dx, dy, seq)?
             (.Type { text, redact }, .Some(t)) => {
-                let focused = ArgosTransport.pointer_click(req.win_id, t.x, t.y, "left", 1, seq)?
-                if !(focused is .Applied) {
-                    return focused
+                let events: Vec<BatchInput> = [
+                    .Click { x: t.x, y: t.y, expect_seq: .Some(seq) },
+                    .Type { text: text.clone(), redact },
+                ]
+                match ArgosTransport.input_batch(req.win_id, events, true)? {
+                    .Applied { .. } => .Applied
+                    .Stale { expected_seq, actual_seq, .. } => .Stale { expected_seq, actual_seq }
+                    .HumanLocked => .HumanLocked
                 }
-                let quiet_ms = std.num.min(req.quiet_ms, FOCUS_QUIET_MS)
-                let idle = ArgosTransport.wait_idle(req.win_id, quiet_ms, req.idle_timeout_ms, req.ignore_rects)?
-                ArgosTransport.type_text(req.win_id, text, redact, idle.seq)?
             }
             (.Type { text, redact }, .None) => ArgosTransport.type_text(req.win_id, text, redact, seq)?
             (.Key { key, mods }, _) => ArgosTransport.send_key(req.win_id, key, mods, seq)?
@@ -569,10 +915,69 @@ priv fn apply_action(req: ActRequest, target: Option<Grounded>, seq: u64) -> Inp
     }
 }
 
-/// Has the model compare the window before and after the action.
+/// Waits until the window has taken the input in, and tells what came of it. The model is asked only when something
+/// changed.
+priv fn settle(mut state: ExecutorState, intent: Intent, view: View, mut trace: ActTrace) -> Outcome
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    let pre_seq = view.frame.damage_seq
+    let idle = ArgosTransport.wait_idle(intent.win_id, intent.quiet_ms, intent.idle_timeout_ms, intent.ignore_rects) catch {
+        e => fail argos_failed(e)
+    }
+    let damage = ArgosTransport.damage_rects(intent.win_id, pre_seq) catch { e => fail argos_failed(e) }
+    let after = capture(intent.win_id)?
+    trace.post_seq = after.damage_seq
+    trace.post_tile_hash = masked_tile_hash(after, intent.ignore_rects)
+    trace.damage_rect_count = damage.rects.len()
+
+    let same_pixels = trace.post_tile_hash == trace.pre_tile_hash
+    if after.damage_seq == pre_seq || (same_pixels && !damage.outside(intent.ignore_rects)) {
+        return .NoEffect { seq: after.damage_seq, reason: "zero damage after action" }
+    }
+    let key = LoopKey {
+        pre_tile_hash: trace.pre_tile_hash.clone(),
+        step_id: intent.step_id.clone(),
+        qbox: quantise_box(box_around(view.targets), view.frame.width, view.frame.height),
+        post_tile_hash: trace.post_tile_hash.clone(),
+    }
+    if state.check_and_record_loop(key) {
+        fail .LoopDetected { step_id: intent.step_id.clone() }
+    }
+    verify_effect(mut state, intent, [view.png.clone(), png_of(after)?], after.damage_seq, idle.idle, mut trace)?
+}
+
+/// The smallest box that holds all of `targets`, or an empty one in the corner without any.
+priv fn box_around(targets: Vec<Grounded>) -> NormBox {
+    if targets.is_empty() {
+        return NormBox { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    }
+    let all = targets[0].rect
+    for t in targets {
+        all = NormBox {
+            left: std.num.min(all.left, t.rect.left),
+            top: std.num.min(all.top, t.rect.top),
+            right: std.num.max(all.right, t.rect.right),
+            bottom: std.num.max(all.bottom, t.rect.bottom),
+        }
+    }
+    all
+}
+
+/// Whether anything was damaged that `ignore_rects` do not cover.
+priv fn DamageSince.outside(d: DamageSince, ignore_rects: Vec<Rect>) -> bool {
+    for damaged in d.rects {
+        if ignore_rects.find_index({ r => r.holds(damaged) }) is .None {
+            return true
+        }
+    }
+    false
+}
+
+/// Has the model compare the window before and after the input.
 priv fn verify_effect(
     mut state: ExecutorState,
-    req: ActRequest,
+    intent: Intent,
     move images: Vec<ImageBlob>,
     seq: u64,
     settled: bool,
@@ -582,7 +987,7 @@ priv fn verify_effect(
     fails { SkybleedError }
 {
     let postcond = Question.Noul {
-        instructions: req.expect.clone(),
+        instructions: intent.expect.clone(),
         true_criteria: .Some("The described postcondition clearly occurred and is visible."),
         false_criteria: .Some("The described postcondition did NOT occur or nothing meaningfully changed."),
     }
@@ -591,19 +996,16 @@ priv fn verify_effect(
         modal_question(),
         handoff_question(),
     ]
-    let typed: Option<str> = match req.action {
-        .Type { text, redact: false } => .Some(text.clone())
-        _ => .None
-    }
-    if typed is .Some(_) {
-        questions.push(NamedQuestion {
-            name: "readback",
-            question: .Text { instructions: "Read the exact text currently displayed inside the focused input field." },
-        })
+    // A "text" question reads the state, not the pixels, so the field is checked with a yes or no question.
+    let attempted = " (${intent.what})"
+    if intent.typed is .Some(text) {
+        let shown = "Does the focused input field in Image 2 visibly display the exact text ${std.json.encode(text)}?"
+        questions.push(ask_noul("field_matches", shown))
+        attempted = ""
     }
     let reply = state.decide(DecideRequest {
-        model: if req.risk is .Commit { .Ultra } else { .Small },
-        state: "Image 1 is the window BEFORE the attempted action (${describe_action(req)}). Image 2 is the window AFTER.",
+        model: if intent.risk is .Commit { .Ultra } else { .Small },
+        state: "Image 1 is the window BEFORE the attempted action$attempted. Image 2 is the window AFTER.",
         images,
         questions,
     })?
@@ -616,30 +1018,28 @@ priv fn verify_effect(
     let gate = handoff_answer(reply)?
     trace.handoff_trigger = gate.trigger
     if gate.closed(limits) {
-        let detail = "${trigger_name(gate.trigger)} needs a human after: ${describe_action(req)}"
-        return block(req, seq, gate, detail)?
+        let detail = "${trigger_name(gate.trigger)} needs a human after: ${intent.what}"
+        return block(intent, seq, gate, detail)?
     }
 
-    let evidence = "postcondition ${std.json.encode(req.expect)}: $prob"
-    if typed is .Some(text) {
-        evidence.push(match text_answer(reply, "readback")? {
-            .Some(read) if read.trim() == text.trim() => ", the field reads back as typed"
-            .Some(read) => ", the field reads ${std.json.encode(read)}"
-            .None => ", the field could not be read back"
-        })
+    let evidence = "postcondition ${std.json.encode(intent.expect)}: $prob"
+    let met = prob >= if intent.risk is .Commit { limits.postcond_commit } else { limits.postcond_safe }
+    if intent.typed is .Some(_) {
+        let matches = noul_answer(reply, "field_matches")?
+        evidence.push(", field_matches: $matches")
+        met = met && matches >= limits.postcond_safe
     }
     if !settled {
         evidence.push(", the window was still changing")
     }
-    let needed = if req.risk is .Commit { limits.postcond_commit } else { limits.postcond_safe }
-    if prob >= needed {
+    if met {
         return .Advanced { seq, confidence: prob, evidence }
     }
     .Unexpected { seq, modal_detected: trace.modal_prob >= limits.modal_min, postcond_prob: prob, evidence }
 }
 
 /// Verifies on a fresh settled frame that a task is done. `d1.3-ultra` must agree with the claim, and there must be
-/// evidence besides: a text read from the window, or a check the caller made elsewhere.
+/// evidence besides: a text read from the window, something visible in it, or a check the caller made elsewhere.
 pub fn verify_done(mut state: ExecutorState, req: DoneRequest) -> DoneResult
     needs { ArgosTransport, Decider, std.sys.Clock }
     fails { SkybleedError }
@@ -661,6 +1061,9 @@ pub fn verify_done(mut state: ExecutorState, req: DoneRequest) -> DoneResult
     if req.evidence_question is .Some(asked) {
         questions.push(NamedQuestion { name: "evidence", question: .Text { instructions: asked.clone() } })
     }
+    if req.evidence_box is .Some(referent) {
+        questions.push(NamedQuestion { name: "evidence_box", question: .Box { instructions: referent.clone() } })
+    }
     let reply = state.decide(DecideRequest {
         model: .Ultra,
         state: "A ${frame.width}x${frame.height} application window after a task that is claimed to be done.",
@@ -669,13 +1072,15 @@ pub fn verify_done(mut state: ExecutorState, req: DoneRequest) -> DoneResult
     })?
     let ultra_prob = noul_answer(reply, "claim_met")?
     let evidence: Option<str> = if req.evidence_question is .Some(_) { text_answer(reply, "evidence")? } else { .None }
+    let visible: Option<f64> = if req.evidence_box is .Some(_) { evidence_box_answer(reply)? } else { .None }
     let agreed = ultra_prob >= state.thresholds.postcond_commit
-    let proven = req.non_visual_verified || evidence is .Some(_)
+    let proven = req.non_visual_verified || evidence is .Some(_) || visible is .Some(_)
     DoneResult {
         verified: agreed && proven,
         seq: frame.damage_seq,
         ultra_prob,
         extracted_evidence: evidence,
+        evidence_box_found: visible,
         reason: if !agreed {
             "the claim is not visible in the window"
         } else if !proven {
@@ -684,4 +1089,10 @@ pub fn verify_done(mut state: ExecutorState, req: DoneRequest) -> DoneResult
             "the claim is visible and there is evidence"
         },
     }
+}
+
+/// How surely the evidence is visible, or `.None` when that is not sure enough to count.
+priv fn evidence_box_answer(reply: DecideResponse) -> Option<f64> fails { SkybleedError } {
+    let .Box { rect, found, confidence } = find_answer(reply, "evidence_box")? else { fail wrong_answer("evidence_box") }
+    if rect is .Some(_) && found >= EVIDENCE_FOUND_MIN && confidence >= EVIDENCE_CONF_MIN { .Some(found) } else { .None }
 }

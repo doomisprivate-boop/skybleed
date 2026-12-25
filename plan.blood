@@ -1,0 +1,180 @@
+/// Verified plans: compiled from the traces of steps that advanced, kept as JSON, and replayed without a planner.
+namespace skybleed
+
+/// The version of [[CachedPlan]] that this program writes and reads.
+priv const PLAN_SCHEMA: u32 = 1
+
+/// How long a window must be quiet before a replayed step looks at it, and how long to wait for that.
+priv const REPLAY_QUIET_MS: u64 = 150
+priv const REPLAY_IDLE_TIMEOUT_MS: u64 = 2_000
+
+/// Reads the JSON Lines file at `path` that [[append_trace]] wrote. Blank lines count for nothing.
+pub fn load_traces(path: str) -> Vec<ActTrace> needs { std.sys.Fs } fails { SkybleedError } {
+    let lines = read_input(path)?.split("\n")
+    let traces: Vec<ActTrace> = []
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty() {
+            traces.push(std.json.decode<ActTrace>(lines[i]) catch { bad => fail invalid("line ${i + 1} of '$path': ${bad.format()}") })
+        }
+    }
+    traces
+}
+
+/// The text of a file that the caller named.
+priv fn read_input(path: str) -> str needs { std.sys.Fs } fails { SkybleedError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail invalid("cannot read '$path': ${kind.message()}")
+        std.Malformed { .. } => fail invalid("'$path' is not UTF-8")
+    }
+}
+
+/// The steps of `traces` that advanced, as a plan. A step that did not advance is left out, and so is one whose trace
+/// names no action, as that of a batch. Fails `InvalidInput` when a trace is of a redacted text, which a plan could
+/// not type again, and when no step is left.
+pub fn compile_plan_from_traces(
+    name: str,
+    traces: Vec<ActTrace>,
+    done_claim: Option<str>,
+    done_evidence_box: Option<str>,
+) -> CachedPlan
+    fails { SkybleedError }
+{
+    if done_claim is .None && done_evidence_box is .Some(_) {
+        fail invalid("evidence for the end of a plan needs a claim")
+    }
+    let steps: Vec<PlanStep> = []
+    for trace in traces {
+        let .Some(action) = trace.action else { continue }
+        if action is .Type { redact: true, .. } {
+            fail invalid("step '${trace.step_id}' typed a redacted text, which a plan cannot hold")
+        }
+        if trace.outcome is .Advanced { .. } {
+            steps.push(.Single {
+                step_id: trace.step_id.clone(),
+                referent: trace.referent.clone(),
+                action: action.clone(),
+                expect: trace.expect.clone(),
+                risk: trace.risk,
+            })
+        }
+    }
+    if steps.is_empty() {
+        fail invalid("no step in the traces can be replayed")
+    }
+    CachedPlan {
+        schema_version: PLAN_SCHEMA,
+        name: name.clone(),
+        steps,
+        done_claim: done_claim.clone(),
+        done_evidence_box: done_evidence_box.clone(),
+    }
+}
+
+/// Writes `plan` as indented JSON, in place of what was at `path`.
+pub fn save_plan(path: str, plan: CachedPlan) needs { std.sys.Fs } fails { SkybleedError } {
+    let text = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(plan, std.json.PrettyOptions {}, mut text)
+    text.push_byte('\n')
+    std.sys.Fs.write_atomic(path, text) catch { e => fail invalid("cannot write '$path': ${e.kind.message()}") }
+}
+
+/// Reads a plan that [[save_plan]] wrote or a person did. Fails `InvalidInput` for one of another version.
+pub fn load_plan(path: str) -> CachedPlan needs { std.sys.Fs } fails { SkybleedError } {
+    let text = read_input(path)?
+    let plan = std.json.decode<CachedPlan>(text) catch { bad => fail invalid("'$path': ${bad.format()}") }
+    if plan.schema_version != PLAN_SCHEMA {
+        fail invalid("'$path' has plan version ${plan.schema_version}, expected $PLAN_SCHEMA")
+    }
+    plan
+}
+
+/// Takes the steps of `plan` in order, each verified as [[act]] and [[act_batch]] do, and stops at the first that does not
+/// advance. When all have advanced and the plan has a claim, that is verified too. Nothing is planned anew.
+///
+/// With `trace_path` every step is added to that file. `non_visual_done` says that the caller verified the claim elsewhere.
+pub fn replay_plan(
+    mut state: ExecutorState,
+    win_id: u64,
+    plan: CachedPlan,
+    trace_path: Option<str>,
+    non_visual_done: bool,
+) -> ReplayResult
+    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+    fails { SkybleedError }
+{
+    if plan.steps.is_empty() {
+        fail invalid("plan '${plan.name}' has no steps")
+    }
+    let started_ms = monotonic_ms()
+    let (calls_before, cost_before) = (state.decider_calls_used, state.cost_usd_used)
+    let reports: Vec<ReplayStepReport> = []
+    let failed_at: Option<u64> = .None
+    for i in 0..plan.steps.len() {
+        let trace = replay_step(mut state, win_id, plan.steps[i])?
+        if trace_path is .Some(path) {
+            append_trace(path, trace) catch {
+                e => fail invalid("step $i came to ${std.json.encode(trace.outcome)}, but its trace was not written to '$path': ${e.kind.message()}")
+            }
+        }
+        reports.push(ReplayStepReport { index: i, step_id: trace.step_id.clone(), outcome: trace.outcome.clone() })
+        if !(trace.outcome is .Advanced { .. }) {
+            failed_at = .Some(i)
+            break
+        }
+    }
+    let done: Option<DoneResult> = match plan.done_claim {
+        .Some(claim) if failed_at is .None => .Some(verify_done(mut state, DoneRequest {
+            win_id,
+            claim: claim.clone(),
+            evidence_box: plan.done_evidence_box.clone(),
+            non_visual_verified: non_visual_done,
+        })?)
+        _ => .None
+    }
+    let verified = match done {
+        .Some(result) => result.verified
+        .None => true
+    }
+    ReplayResult {
+        completed: failed_at is .None && verified,
+        executed_steps: reports.len(),
+        total_steps: plan.steps.len(),
+        failed_at,
+        step_reports: reports,
+        done,
+        total_decider_calls: state.decider_calls_used - calls_before,
+        total_cost_usd: state.cost_usd_used - cost_before,
+        elapsed_ms: monotonic_ms().saturating_sub(started_ms),
+    }
+}
+
+/// Takes one step once what the step before set in motion has come to rest.
+priv fn replay_step(mut state: ExecutorState, win_id: u64, step: PlanStep) -> ActTrace
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    let ignored = match step {
+        .Single { ignore_rects, .. } | .Batch { ignore_rects, .. } => ignore_rects.clone()
+    }
+    // A window that never rests is for the step to judge.
+    let _ = ArgosTransport.wait_idle(win_id, REPLAY_QUIET_MS, REPLAY_IDLE_TIMEOUT_MS, ignored) catch { e => fail argos_failed(e) }
+    match step {
+        .Single { step_id, referent, action, expect, risk, .. } => act(mut state, ActRequest {
+            win_id,
+            step_id: step_id.clone(),
+            referent: referent.clone(),
+            action: action.clone(),
+            expect: expect.clone(),
+            risk,
+            ignore_rects: ignored,
+        })?.1
+        .Batch { step_id, steps, expect, risk, .. } => traced_batch(mut state, ActBatchRequest {
+            win_id,
+            step_id: step_id.clone(),
+            steps: steps.clone(),
+            expect: expect.clone(),
+            risk,
+            ignore_rects: ignored,
+        })?.1
+    }
+}

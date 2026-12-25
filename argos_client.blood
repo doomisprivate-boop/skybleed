@@ -84,6 +84,54 @@ priv struct WireKey {
     expect_seq: u64
 }
 
+/// One event of a batch. The daemon has a default for every field but `kind`.
+@derive(std.Json)
+priv struct WireBatchEvent {
+    kind: str
+    @std.Json(omit_empty: true)
+    expect_seq: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    text: Option<str> = .None
+    @std.Json(omit_empty: true)
+    redact: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    key: Option<str> = .None
+    @std.Json(omit_empty: true)
+    mods: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    action: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pointer_kind: Option<str> = .None
+    @std.Json(omit_empty: true)
+    x: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    y: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    button: Option<str> = .None
+    @std.Json(omit_empty: true)
+    clicks: Option<u32> = .None
+    @std.Json(omit_empty: true)
+    dx: Option<f64> = .None
+    @std.Json(omit_empty: true)
+    dy: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct WireBatchParams {
+    win_id: u64
+    events: Vec<WireBatchEvent>
+    stop_on_stale: bool
+}
+
+@derive(Copy, std.Json)
+priv struct WireBatchResult {
+    applied: u64
+    total: u64
+    stopped_stale: bool
+    seq: u64
+    expected_seq: Option<u64> = .None
+}
+
 @derive(std.Json)
 priv struct WireHandoffParams {
     win_id: u64
@@ -164,6 +212,9 @@ pub layer ArgosTransport.Live(move link: ArgosLink): ArgosTransport needs { std.
         let params = std.json.encode(WireKey { win_id, key: key.clone(), mods: mods.clone(), action: "tap", expect_seq })
         held.with_mutex(|mut c: ArgosClient| -> InputApplyOutcome { input_outcome(call_argos(mut c, "key", params, 0)?)? })
     }
+    fn input_batch(win_id: u64, events: Vec<BatchInput>, stop_on_stale: bool) -> BatchApplyOutcome fails { ArgosClientError } {
+        held.with_mutex(|mut c: ArgosClient| -> BatchApplyOutcome { send_batch(mut c, win_id, events, stop_on_stale)? })
+    }
     fn handoff_request(win_id: u64, reason: str) -> bool fails { ArgosClientError } {
         let params = std.json.encode(WireHandoffParams { win_id, reason: reason.clone() })
         held.with_mutex(|mut c: ArgosClient| -> bool {
@@ -234,10 +285,57 @@ priv fn send_pointer(mut c: ArgosClient, pointer: WirePointer) -> InputApplyOutc
 /// `pointer` with its window-local point as pixels of the window's frame, which is how the daemon counts. The origin of
 /// the last frame holds because `expect_seq` refuses a window that changed since.
 priv fn ArgosClient.on_frame(c: ArgosClient, pointer: WirePointer) -> WirePointer fails { ArgosClientError } {
-    let .Some((origin_x, origin_y)) = c.origins.lookup(pointer.win_id) else {
-        fail .Protocol { detail: "pointer input before a frame of window ${pointer.win_id}" }
+    let (x, y) = c.frame_point(pointer.win_id, pointer.x, pointer.y)?
+    WirePointer { x, y, ..pointer.clone() }
+}
+
+/// A window-local point as pixels of the window's last frame.
+priv fn ArgosClient.frame_point(c: ArgosClient, win_id: u64, x: f64, y: f64) -> (f64, f64) fails { ArgosClientError } {
+    let .Some((origin_x, origin_y)) = c.origins.lookup(win_id) else {
+        fail .Protocol { detail: "pointer input before a frame of window $win_id" }
     }
-    WirePointer { x: pointer.x - origin_x.to_f64(), y: pointer.y - origin_y.to_f64(), ..pointer.clone() }
+    (x - origin_x.to_f64(), y - origin_y.to_f64())
+}
+
+/// Sends input whose points are window-local, to be applied in one go.
+priv fn send_batch(mut c: ArgosClient, win_id: u64, events: Vec<BatchInput>, stop_on_stale: bool) -> BatchApplyOutcome
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { ArgosClientError }
+{
+    let sent: Vec<WireBatchEvent> = []
+    for event in events {
+        sent.push(c.wire_event(win_id, event)?)
+    }
+    let params = std.json.encode(WireBatchParams { win_id, events: sent, stop_on_stale })
+    batch_outcome(call_argos(mut c, "input_batch", params, 0)?)?
+}
+
+priv fn ArgosClient.wire_event(c: ArgosClient, win_id: u64, event: BatchInput) -> WireBatchEvent fails { ArgosClientError } {
+    match event {
+        .Click { x, y, button, clicks, expect_seq } => {
+            let (px, py) = c.frame_point(win_id, x, y)?
+            WireBatchEvent {
+                kind: "pointer", expect_seq, pointer_kind: .Some("click"), x: .Some(px), y: .Some(py),
+                button: .Some(button.clone()), clicks: .Some(clicks),
+            }
+        }
+        .Move { x, y, expect_seq } => {
+            let (px, py) = c.frame_point(win_id, x, y)?
+            WireBatchEvent { kind: "pointer", expect_seq, pointer_kind: .Some("move"), x: .Some(px), y: .Some(py) }
+        }
+        .Scroll { x, y, dx, dy, expect_seq } => {
+            let (px, py) = c.frame_point(win_id, x, y)?
+            WireBatchEvent {
+                kind: "pointer", expect_seq, pointer_kind: .Some("scroll"), x: .Some(px), y: .Some(py), dx: .Some(dx), dy: .Some(dy),
+            }
+        }
+        .Type { text, redact, expect_seq } => WireBatchEvent {
+            kind: "type", expect_seq, text: .Some(text.clone()), redact: .Some(redact),
+        }
+        .Key { key, mods, expect_seq } => WireBatchEvent {
+            kind: "key", expect_seq, key: .Some(key.clone()), mods: .Some(mods.clone()), action: .Some("tap"),
+        }
+    }
 }
 
 /// Reads the pixels of `shown` from the start of `file`.
@@ -290,6 +388,18 @@ priv fn input_outcome(reply: jsonrpc.Response) -> InputApplyOutcome fails { Argo
     }
     let .Some(stale) = told else { fail .Protocol { detail: "a stale input without data" } }
     .Stale { expected_seq: stale.expected_seq, actual_seq: stale.seq }
+}
+
+/// What became of a batch.
+priv fn batch_outcome(reply: jsonrpc.Response) -> BatchApplyOutcome fails { ArgosClientError } {
+    if reply.error() is .Some(e) && e.code == HUMAN_CONTROL_LOCKED {
+        return .HumanLocked
+    }
+    let r = result_of<WireBatchResult>("input_batch", reply)?
+    if r.stopped_stale {
+        return .Stale { applied: r.applied, total: r.total, expected_seq: r.expected_seq ?? 0, actual_seq: r.seq }
+    }
+    .Applied { applied: r.applied, total: r.total, seq: r.seq }
 }
 
 priv fn link_io(what: str, e: std.sys.IoError) -> ArgosClientError {

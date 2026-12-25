@@ -31,6 +31,66 @@ test "cli: every action is spelled with its own options" {
     assert parsed_action(["--action", "key", "--key", "t", "--mods", "Ctrl,Shift"])? == .Key { key: "t", mods: ["Ctrl", "Shift"] }
 }
 
+test "cli: act-batch, compile-plan, replay and visual evidence" {
+    let batch = CliCommand.ActBatch {
+        socket: "/s", trace: .None, endpoint: LIQUID_ENDPOINT, win_id: 7, steps_json: "/b.json", expect: "Filled?", risk: .Safe,
+    }
+    let args: Vec<str> = ["act-batch", "--socket", "/s", "--win", "7", "--steps-json", "/b.json", "--expect", "Filled?"]
+    assert parse_cli_args(args)? == batch
+    for arg in ["--risk", "commit", "--trace", "/t", "--endpoint", "https://e"] { args.push(arg.clone()) }
+    assert parse_cli_args(args)? == .ActBatch {
+        socket: "/s", trace: .Some("/t"), endpoint: "https://e", win_id: 7, steps_json: "/b.json", expect: "Filled?", risk: .Commit,
+    }
+    assert parse_cli_args(["compile-plan", "--name", "n", "--traces", "/t", "--out", "/p"])? == .CompilePlan {
+        name: "n", traces: "/t", out: "/p", done_claim: .None, done_evidence_box: .None,
+    }
+    assert parse_cli_args([
+        "compile-plan", "--name", "n", "--traces", "/t", "--out", "/p", "--done-claim", "Done?", "--done-evidence-box", "The banner.",
+    ])? == .CompilePlan { name: "n", traces: "/t", out: "/p", done_claim: .Some("Done?"), done_evidence_box: .Some("The banner.") }
+    assert parse_cli_args(["replay", "--socket", "/s", "--win", "7", "--plan", "/p"])? == .Replay {
+        socket: "/s", trace: .None, endpoint: LIQUID_ENDPOINT, win_id: 7, plan: "/p", non_visual_verified: false,
+    }
+    assert parse_cli_args(["replay", "--socket", "/s", "--win", "7", "--plan", "/p", "--trace", "/t", "--non-visual-ok"])? == .Replay {
+        socket: "/s", trace: .Some("/t"), endpoint: LIQUID_ENDPOINT, win_id: 7, plan: "/p", non_visual_verified: true,
+    }
+    assert parse_cli_args(["done", "--socket", "/s", "--win", "1", "--claim", "Done?", "--evidence-box", "The banner."])? == .Done {
+        socket: "/s", request: DoneRequest { win_id: 1, claim: "Done?", evidence_box: .Some("The banner.") },
+    }
+    let wrong: Vec<Vec<str>> = [
+        ["act-batch", "--socket", "/s", "--win", "7", "--expect", "x"],
+        ["compile-plan", "--name", "n", "--traces", "/t"],
+        ["compile-plan", "--name", "n", "--traces", "/t", "--out", "/p", "--socket", "/s"],
+        ["replay", "--socket", "/s", "--win", "7"],
+        ["replay", "--socket", "/s", "--win", "7", "--plan", "/p", "--expect", "x"],
+    ]
+    for line in wrong {
+        assert (try parse_cli_args(line)) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "cli: the steps of a batch are read as the usage shows them" {
+    provide { std.sys.MemFs } {
+        let shown = cli_usage()
+        let start = shown.find("[{")?
+        std.sys.write_text("/b.json", shown[start..shown.find("}]")? + 2])?
+        assert load_batch_steps("/b.json")? == [
+            BatchStep { referent: "The Name field.", action: .Type { text: "Ada" } },
+            BatchStep { referent: "", action: .Key { key: "Tab" } },
+        ]
+        std.sys.write_text("/b.json", r#"[{"referent":"x"}]"#)?
+        assert (try load_batch_steps("/b.json")) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "cli: compile-plan writes a plan without a session or a key" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        append_trace("/t", click_trace("s1", advanced()))?
+        assert write_plan("n", "/t", "/p", .None, .None) == 0
+        assert load_plan("/p")? == CachedPlan { name: "n", steps: [single("s1")] }
+        assert write_plan("n", "/none", "/p", .None, .None) == EXIT_FAILURE
+    }
+}
+
 test "cli: done and mcp" {
     assert parse_cli_args(["done", "--socket", "/s", "--win", "1", "--claim", "Done?", "--evidence-question", "The ID.", "--non-visual-ok"])? == .Done {
         socket: "/s",

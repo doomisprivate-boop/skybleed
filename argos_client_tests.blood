@@ -74,6 +74,42 @@ test "argos client: frame_attach brings the file, and a frame is read out of it"
     }
 }
 
+test "argos client: a batch goes out in one request, with its points counted from the corner of the frame" {
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, bwl.ScmSys } {
+        let d = FakeDaemon.open()?
+        defer FakeDaemon.close(move d)
+        d.asked()?
+        let events: Vec<BatchInput> = [
+            .Click { x: 10.0, y: 20.5, expect_seq: .Some(41) },
+            .Type { text: "hi", redact: true },
+            .Move { x: 0.0, y: 0.0 },
+            .Scroll { x: 1.0, y: 2.0, dx: 0.0, dy: -15.0 },
+            .Key { key: "t", mods: ["Ctrl"] },
+        ]
+        assert (try send_batch(mut d.client, 3, events, true)) is .Err(.Protocol { .. })
+        d.client.origins.insert(3, (-5, -7))
+        std.sys.Net.send(d.far, reply_line(2, r#""result":{"win_id":3,"applied":5,"total":5,"stopped_stale":false,"seq":41,"expected_seq":null}"#))?
+        assert send_batch(mut d.client, 3, events, true)? == .Applied { applied: 5, total: 5, seq: 41 }
+        let sent = [
+            r#"{"kind":"pointer","expect_seq":41,"pointer_kind":"click","x":15.0,"y":27.5,"button":"left","clicks":1}"#,
+            r#"{"kind":"type","text":"hi","redact":true}"#,
+            r#"{"kind":"pointer","pointer_kind":"move","x":5.0,"y":7.0}"#,
+            r#"{"kind":"pointer","pointer_kind":"scroll","x":6.0,"y":9.0,"dx":0.0,"dy":-15.0}"#,
+            r#"{"kind":"key","key":"t","mods":["Ctrl"],"action":"tap"}"#,
+        ]
+        let list = std.text.join([s.clone() for s in sent], ",")
+        assert d.asked()?.contains("\"method\":\"input_batch\",\"params\":{\"win_id\":3,\"events\":[$list],\"stop_on_stale\":true}")
+    }
+}
+
+test "argos client: a batch that went stale tells how far it came, and human control is an outcome" {
+    let stale = parsed(r#""result":{"win_id":3,"applied":2,"total":5,"stopped_stale":true,"seq":43,"expected_seq":41}"#)?
+    assert batch_outcome(stale)? == .Stale { applied: 2, total: 5, expected_seq: 41, actual_seq: 43 }
+    assert batch_outcome(parsed(r#""error":{"code":-32002,"message":"locked"}"#)?)? is .HumanLocked
+    assert (try batch_outcome(parsed(r#""error":{"code":-32602,"message":"event 0: bad"}"#)?))
+        == .Err(.Rpc { code: -32602, message: "event 0: bad" })
+}
+
 test "argos client: input carries expect_seq, and waits carry ignore_rects" {
     let rects: Vec<Rect> = [Rect { x: -1, y: 2, width: 3, height: 4 }]
     assert std.json.encode(WireIdleParams { win_id: 1, quiet_ms: 250, timeout_ms: 3000, ignore_rects: rects })

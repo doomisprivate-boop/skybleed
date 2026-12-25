@@ -7,7 +7,10 @@ priv struct SceneState {
     frames: Vec<RawFrame>
     /// What became of each input, in order. After them all input is applied.
     inputs: Vec<InputApplyOutcome> = []
+    /// The same for batches.
+    batches: Vec<BatchApplyOutcome> = []
     damage: Vec<Rect> = [Rect { x: 0, y: 0, width: 32, height: 16 }]
+    damage_seq: Option<u64> = .None
     idle: bool = true
     /// The answers to each decision, in order.
     replies: Vec<Vec<NamedAnswer>> = []
@@ -40,7 +43,7 @@ priv layer ScriptedScene(move start: SceneState): ArgosTransport, Decider, Scene
     fn damage_rects(win_id: u64, since_seq: u64) -> DamageSince {
         held.with_mutex(|mut s: SceneState| -> DamageSince {
             s.calls.push("damage $win_id $since_seq")
-            DamageSince { win_id, seq: s.frames[0].damage_seq, overflowed: false, rects: s.damage.clone() }
+            DamageSince { win_id, seq: s.damage_seq ?? s.frames[0].damage_seq, overflowed: false, rects: s.damage.clone() }
         })
     }
     fn pointer_click(win_id: u64, x: f64, y: f64, button: str, clicks: u32, expect_seq: u64) -> InputApplyOutcome {
@@ -57,6 +60,13 @@ priv layer ScriptedScene(move start: SceneState): ArgosTransport, Decider, Scene
     }
     fn send_key(win_id: u64, key: str, mods: Vec<str>, expect_seq: u64) -> InputApplyOutcome {
         held.with_mutex(|mut s: SceneState| -> InputApplyOutcome { s.input("key $win_id $key ${std.text.join(mods, "+")} @$expect_seq") })
+    }
+    fn input_batch(win_id: u64, events: Vec<BatchInput>, stop_on_stale: bool) -> BatchApplyOutcome {
+        held.with_mutex(|mut s: SceneState| -> BatchApplyOutcome {
+            s.calls.push("batch $win_id $stop_on_stale ${std.json.encode(events)}")
+            let total = events.len()
+            if s.batches.is_empty() { .Applied { applied: total, total, seq: s.frames[0].damage_seq } } else { next_of(mut s.batches) }
+        })
     }
     fn handoff_request(win_id: u64, reason: str) -> bool {
         held.with_mutex(|mut s: SceneState| -> bool {
@@ -115,10 +125,14 @@ priv fn text_reply(name: str, text: Option<str>, found: f64) -> NamedAnswer {
     NamedAnswer { name: name.clone(), answer: .Text { text: text.clone(), found } }
 }
 
-/// The right half of a frame, found with `confidence`. Its middle is (20, 6) window-local.
 priv fn target(found: f64, confidence: f64) -> NamedAnswer {
+    box_reply("target_box", found, confidence)
+}
+
+/// The right half of a frame, found with `confidence`. Its middle is (20, 6) window-local.
+priv fn box_reply(name: str, found: f64, confidence: f64) -> NamedAnswer {
     let rect = NormBox { left: 0.5, top: 0.0, right: 1.0, bottom: 1.0 }
-    NamedAnswer { name: "target_box", answer: .Box { rect: if found >= 0.5 { .Some(rect) } else { .None }, found, confidence } }
+    NamedAnswer { name: name.clone(), answer: .Box { rect: if found >= 0.5 { .Some(rect) } else { .None }, found, confidence } }
 }
 
 /// Nothing in the way, and the target found with `confidence`.
@@ -132,6 +146,13 @@ priv fn effect(prob: f64) -> Vec<NamedAnswer> {
 
 priv fn click_request() -> ActRequest {
     ActRequest { win_id: 7, step_id: "s1", referent: "The Save button.", action: .Click {}, expect: "Did it save?" }
+}
+
+/// The trace of a click that came to `outcome`.
+priv fn click_trace(step_id: str, outcome: Outcome) -> ActTrace needs { std.sys.Clock } {
+    let request = ActRequest { step_id: step_id.clone(), ..click_request() }
+    let blank = blank_trace(act_intent(request), .Some(request.action.clone()))
+    ActTrace { outcome: outcome.clone(), ..blank }
 }
 
 priv fn fresh_state() -> ExecutorState needs { std.sys.Clock } {
@@ -228,7 +249,7 @@ test "act: a window that changed first is Stale, and one under human control Blo
         let state = fresh_state()
         let (outcome, trace) = act(mut state, click_request())?
         assert outcome == .Stale { expected_seq: 10, actual_seq: 11 } && trace.outcome == outcome
-        assert Scene.take_calls() == ["frame 7 true", "click 7 20.0 6.0 left 1 @10"]
+        assert Scene.take_calls() == ["frame 7 true", "click 7 20.0 6.0 left 1 @10", "damage 7 10", "frame 7 true"]
         let (locked, _) = act(mut state, click_request())?
         assert locked == .Blocked {
             seq: 12, trigger: .Permission, handoff_requested: false, confidence: 1.0, detail: "human control locked",
@@ -357,40 +378,111 @@ test "act: no step begins without a budget, and no input is sent that could not 
     }
 }
 
-test "act: type focuses the referent, types on the frame that came of it, and reads the field back" {
-    let request = ActRequest { action: .Type { text: "Ada" }, ..click_request() }
+test "act: type focuses the referent and types atomically via input_batch, then checks the field in the pixels" {
+    let request = ActRequest { action: .Type { text: "Ada \"L\"" }, ..click_request() }
+    let expected_events: Vec<BatchInput> = [
+        .Click { x: 20.0, y: 6.0, expect_seq: .Some(10) },
+        .Type { text: "Ada \"L\"", redact: false },
+    ]
+    let batch_call = "batch 7 true ${std.json.encode(expected_events)}"
     let frames: Vec<RawFrame> = [plain_frame(10, 0), plain_frame(11, 200)]
-    for (read, said) in [("Ada ", "reads back as typed"), ("Bob", "the field reads \"Bob\"")] {
+    for (matches, advances) in [(0.9f64, true), (0.70, true), (0.69, false)] {
         let after = effect(0.9)
-        after.push(text_reply("readback", .Some(read.clone()), 0.9))
+        after.push(noul("field_matches", matches))
         provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: frames.clone(), replies: [clear_view(0.9), after] }) } {
             let state = fresh_state()
-            let (outcome, _) = act(mut state, request)?
-            assert outcome is .Advanced { .. }
-            if outcome is .Advanced { evidence, .. } { assert evidence.contains(said) }
+            let (outcome, trace) = act(mut state, request)?
+            match outcome {
+                .Advanced { evidence, .. } => assert advances && evidence.contains("field_matches: $matches")
+                .Unexpected { evidence, postcond_prob, .. } => {
+                    assert !advances && postcond_prob == 0.9 && evidence.contains("field_matches: $matches")
+                }
+                _ => assert false
+            }
             assert Scene.take_calls() == [
-                "frame 7 true", "click 7 20.0 6.0 left 1 @10", "idle 7 100 3000 0", "type 7 Ada false @11", "idle 7 250 3000 0",
+                "frame 7 true", batch_call.clone(), "idle 7 250 3000 0",
                 "damage 7 10", "frame 7 true",
             ]
-            assert question_names(Scene.asked()[1]) == "postcond blocking_modal handoff_gate readback"
+            let asked = Scene.asked()
+            for a in asked { assert !a.state.contains("Ada") }
+            assert asked[1].state == "Image 1 is the window BEFORE the attempted action. Image 2 is the window AFTER."
+            assert question_names(asked[1]) == "postcond blocking_modal handoff_gate field_matches"
+            assert asked[1].questions[3].question == .Noul {
+                instructions: r#"Does the focused input field in Image 2 visibly display the exact text "Ada \"L\""?"#,
+            }
+            assert trace.action == .Some(request.action.clone()) && trace.expect == "Did it save?"
         }
     }
-    // A focus click on a window that changed types nothing.
-    let stale = InputApplyOutcome.Stale { expected_seq: 10, actual_seq: 11 }
-    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: frames.clone(), inputs: [stale], replies: [clear_view(0.9)] }) } {
+    // A focus+type batch on a window that changed types nothing.
+    let stale = BatchApplyOutcome.Stale { applied: 0, total: 2, expected_seq: 10, actual_seq: 11 }
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: frames.clone(), batches: [stale], replies: [clear_view(0.9)] }) } {
         let state = fresh_state()
         assert act(mut state, request)?.0 is .Stale { .. }
-        assert Scene.take_calls() == ["frame 7 true", "click 7 20.0 6.0 left 1 @10"]
+        assert Scene.take_calls() == ["frame 7 true", batch_call, "damage 7 10", "frame 7 true"]
     }
+}
+
+test "act: tiny off-target caret damage re-dispatches unapplied click at fresh seq, overlapping damage stays Stale" {
+    // 200x100 window (20,000 px^2): target box at x=[120..180], y=[60..90].
+    // A 2x16 blinking caret at (10, 10) is 32 px^2 (0.16% of window) and far from target -> benign!
+    let pre = RawFrame { win_id: 7, width: 200, height: 100, origin_x: 0, origin_y: 0, damage_seq: 10, rgba: vec_fill(200 * 100 * 4, 20) }
+    let post = RawFrame { win_id: 7, width: 200, height: 100, origin_x: 0, origin_y: 0, damage_seq: 12, rgba: vec_fill(200 * 100 * 4, 80) }
+    let target = NormBox { left: 0.6, top: 0.6, right: 0.9, bottom: 0.9 }
+    let look_reply: Vec<NamedAnswer> = [
+        NamedAnswer { name: "blocking_modal", answer: .Noul { prob: 0.02 } },
+        NamedAnswer { name: "still_loading", answer: .Noul { prob: 0.02 } },
+        NamedAnswer { name: "handoff_gate", answer: .Choice { choice: "none", confidence: 0.99, probs: [] } },
+        NamedAnswer { name: "target_box", answer: .Box { rect: .Some(target), found: 0.99, confidence: 0.95 } },
+    ]
+    let stale = InputApplyOutcome.Stale { expected_seq: 10, actual_seq: 11 }
+    let caret: Vec<Rect> = [Rect { x: 10, y: 10, width: 2, height: 16 }]
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: [pre.clone(), post.clone()], inputs: [stale, .Applied], damage: caret, damage_seq: .Some(11), replies: [look_reply.clone(), effect(0.95)] }) } {
+        let state = fresh_state()
+        let (outcome, trace) = act(mut state, click_request())?
+        assert outcome is .Advanced { .. }
+        assert trace.decider_calls == 2
+    }
+    // Coarse full-viewport damage rect (Chromium wl_shm) with only 1 off-target pixel changed -> pixel diff clears it!
+    let full_damage: Vec<Rect> = [Rect { x: 0, y: 0, width: 200, height: 100 }]
+    let mid_off = pre.clone()
+    mid_off.damage_seq = 11
+    mid_off.rgba[(10 * 200 + 10) * 4] = 250
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: [pre.clone(), mid_off, post.clone()], inputs: [stale, .Applied], damage: full_damage.clone(), damage_seq: .Some(11), replies: [look_reply.clone(), effect(0.95)] }) } {
+        let state = fresh_state()
+        let (outcome, trace) = act(mut state, click_request())?
+        assert outcome is .Advanced { .. }
+        assert trace.decider_calls == 2
+    }
+    // Single pixel changed inside target box (130, 70) must remain Stale and never re-dispatch.
+    let mid_hit = pre.clone()
+    mid_hit.damage_seq = 11
+    mid_hit.rgba[(70 * 200 + 130) * 4] = 250
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: [pre, mid_hit, post], inputs: [stale], damage: full_damage, damage_seq: .Some(11), replies: [look_reply] }) } {
+        let state = fresh_state()
+        let (outcome, trace) = act(mut state, click_request())?
+        assert outcome == .Stale { expected_seq: 10, actual_seq: 11 }
+        assert trace.decider_calls == 1
+    }
+}
+
+priv fn vec_fill(n: u64, byte: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0..n { out.push(byte) }
+    out
 }
 
 test "act: a secret reaches the window and nothing else" {
     let request = ActRequest { action: .Type { text: "hunter2", redact: true }, ..click_request() }
+    let expected_events: Vec<BatchInput> = [
+        .Click { x: 20.0, y: 6.0, expect_seq: .Some(10) },
+        .Type { text: "hunter2", redact: true },
+    ]
     provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.9), effect(0.9)] }) } {
         let state = fresh_state()
         let (_, trace) = act(mut state, request)?
-        assert Scene.take_calls().contains("type 7 hunter2 true @12")
+        assert Scene.take_calls().contains("batch 7 true ${std.json.encode(expected_events)}")
         assert !std.json.encode(trace).contains("hunter2")
+        assert trace.action == .Some(.Type { text: "", redact: true })
         for asked in Scene.asked() { assert !"$asked".contains("hunter2") }
         assert question_names(Scene.asked()[1]) == "postcond blocking_modal handoff_gate"
     }
@@ -455,5 +547,202 @@ test "verify_done: a window that does not settle proves nothing" {
         let state = fresh_state()
         let result = verify_done(mut state, DoneRequest { win_id: 7, claim: "Done?", non_visual_verified: true })?
         assert !result.verified && Scene.asked().is_empty()
+    }
+}
+
+test "verify_done: something visible is evidence when it is found for sure" {
+    let request = DoneRequest { win_id: 7, claim: "Is the order placed?", evidence_box: .Some("The green banner.") }
+    for (found, confidence, claim, proves, verified) in [
+        (0.85f64, 0.70f64, 0.9f64, true, true),
+        (0.84, 0.9, 0.9, false, false),
+        (0.9, 0.69, 0.9, false, false),
+        (0.1, 0.9, 0.9, false, false),
+        (0.9, 0.9, 0.84, true, false),
+    ] {
+        let answers: Vec<NamedAnswer> = [noul("claim_met", claim), box_reply("evidence_box", found, confidence)]
+        provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: [plain_frame(10, 0)], replies: [answers] }) } {
+            let state = fresh_state()
+            let result = verify_done(mut state, request)?
+            assert result.verified == verified
+            assert result.evidence_box_found == if proves { .Some(found) } else { .None }
+            let asked = Scene.asked()
+            assert asked.len() == 1 && asked[0].model is .Ultra && asked[0].images.len() == 1
+            assert question_names(asked[0]) == "claim_met evidence_box"
+            assert asked[0].questions[1].question == .Box { instructions: "The green banner." }
+        }
+    }
+}
+
+/// A look before a batch, whose targets are found with `confidences`.
+priv fn batch_view(confidences: [(str, f64)]) -> Vec<NamedAnswer> {
+    let answers: Vec<NamedAnswer> = [noul("blocking_modal", 0.01), noul("still_loading", 0.02), gate("none", 0.99)]
+    for (name, confidence) in confidences {
+        answers.push(box_reply(name, 0.99, confidence))
+    }
+    answers
+}
+
+priv fn form_request() -> ActBatchRequest {
+    ActBatchRequest {
+        win_id: 7,
+        step_id: "b1",
+        steps: [
+            BatchStep { referent: "The Name field.", action: .Type { text: "Ada" } },
+            BatchStep { referent: "The City field.", action: .Type { text: "London" } },
+            BatchStep { referent: "The PIN field.", action: .Type { text: "hunter2", redact: true } },
+        ],
+        expect: "Is the form filled in?",
+    }
+}
+
+priv fn sure_form() -> Vec<NamedAnswer> {
+    batch_view([("target_0", 0.9), ("target_1", 0.8), ("target_2", 0.95)])
+}
+
+test "act_batch: three fields take one look, one burst of input and one check" {
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [sure_form(), effect(0.95)] }) } {
+        let state = fresh_state()
+        let (result, trace) = traced_batch(mut state, form_request())?
+        assert result.outcome is .Advanced { seq: 12, .. }
+        assert (result.grounded_count, result.applied_count, result.decider_calls, result.total_tokens) == (3, 6, 2, 2000)
+        let calls = Scene.take_calls()
+        assert calls.len() == 5 && calls[0] == "frame 7 true" && calls[2] == "idle 7 250 3000 0"
+        assert calls[3] == "damage 7 10" && calls[4] == "frame 7 true"
+        let click = BatchInput.Click { x: 20.0, y: 6.0 }
+        let events: Vec<BatchInput> = [
+            .Click { x: 20.0, y: 6.0, expect_seq: .Some(10) },
+            .Type { text: "Ada" },
+            click.clone(),
+            .Type { text: "London" },
+            click.clone(),
+            .Type { text: "hunter2", redact: true },
+        ]
+        assert calls[1] == "batch 7 true ${std.json.encode(events)}"
+        let asked = Scene.asked()
+        assert asked.len() == 2 && asked[0].model is .Small && asked[0].images.len() == 1 && asked[1].images.len() == 2
+        assert question_names(asked[0]) == "blocking_modal still_loading handoff_gate target_0 target_1 target_2"
+        assert question_names(asked[1]) == "postcond blocking_modal handoff_gate"
+        for a in asked {
+            for text in ["Ada", "London", "hunter2"] { assert !"$a".contains(text) }
+        }
+        assert trace.action is .None && trace.box_confidence == 0.8 && !std.json.encode(trace).contains("hunter2")
+        assert (state.steps_used, state.decider_calls_used, state.cost_usd_used, state.loop_ring.len()) == (1, 2, 1.0, 1)
+    }
+}
+
+test "act_batch: every action becomes its event, and only the first tells the seq" {
+    let steps: Vec<BatchStep> = [
+        BatchStep { referent: "", action: .Key { key: "a", mods: ["Ctrl"] } },
+        BatchStep { referent: "A.", action: .DoubleClick {} },
+        BatchStep { referent: "B.", action: .Move },
+        BatchStep { referent: "", action: .Type { text: "x" } },
+        BatchStep { referent: "C.", action: .Scroll { dx: 1.0, dy: 2.0 } },
+        BatchStep { referent: "D.", action: .Click { button: "right" } },
+    ]
+    let view = batch_view([("target_1", 0.9), ("target_2", 0.9), ("target_4", 0.9), ("target_5", 0.9)])
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [view, effect(0.95)] }) } {
+        let state = fresh_state()
+        let result = act_batch(mut state, ActBatchRequest { steps, ..form_request() })?
+        assert result.outcome is .Advanced { .. } && (result.grounded_count, result.applied_count) == (4, 6)
+        let events: Vec<BatchInput> = [
+            .Key { key: "a", mods: ["Ctrl"], expect_seq: .Some(10) },
+            .Click { x: 20.0, y: 6.0, clicks: 2 },
+            .Move { x: 20.0, y: 6.0 },
+            .Type { text: "x" },
+            .Scroll { x: 20.0, y: 6.0, dx: 1.0, dy: 2.0 },
+            .Click { x: 20.0, y: 6.0, button: "right" },
+        ]
+        assert Scene.take_calls()[1] == "batch 7 true ${std.json.encode(events)}"
+    }
+}
+
+test "act_batch: input without any effect is NoEffect after one decision" {
+    let script = SceneState { frames: [plain_frame(10, 0)], damage: [], replies: [sure_form()] }
+    provide { std.sys.Clock.Test, ScriptedScene(script) } {
+        let state = fresh_state()
+        let result = act_batch(mut state, form_request())?
+        assert result.outcome == .NoEffect { seq: 10, reason: "zero damage after action" }
+        assert (result.decider_calls, result.applied_count) == (1, 6) && Scene.asked().len() == 1
+    }
+}
+
+test "act_batch: a stale batch tells how much was applied, and one under human control is Blocked" {
+    let script = SceneState {
+        frames: [plain_frame(10, 0)],
+        batches: [.Stale { applied: 2, total: 6, expected_seq: 10, actual_seq: 11 }, .HumanLocked],
+        replies: [sure_form(), sure_form()],
+    }
+    provide { std.sys.Clock.Test, ScriptedScene(script) } {
+        let state = fresh_state()
+        let stale = act_batch(mut state, form_request())?
+        assert stale.outcome == .Stale { expected_seq: 10, actual_seq: 11 }
+        assert (stale.grounded_count, stale.applied_count, stale.decider_calls) == (3, 2, 1)
+        let locked = act_batch(mut state, form_request())?
+        assert locked.outcome is .Blocked { detail: "human control locked", handoff_requested: false, .. } && locked.applied_count == 0
+        assert Scene.take_calls().len() == 4
+    }
+}
+
+test "act_batch: a commit with one unsure target calls a human and is not tried again" {
+    let view = batch_view([("target_0", 0.9), ("target_1", 0.84), ("target_2", 0.95)])
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [view] }) } {
+        let state = fresh_state()
+        let result = act_batch(mut state, ActBatchRequest { risk: .Commit, ..form_request() })?
+        assert result.outcome is .Blocked { seq: 10, trigger: .Permission, handoff_requested: true, .. }
+        if result.outcome is .Blocked { confidence, .. } { assert confidence == 0.84 }
+        assert (result.grounded_count, result.applied_count) == (2, 0)
+        assert Scene.asked().len() == 1 && Scene.asked()[0].model is .Ultra
+        let calls = Scene.take_calls()
+        assert calls.len() == 2 && calls[1].starts_with("handoff 7 ") && calls[1].contains("The City field.")
+        assert !calls[1].contains("hunter2")
+    }
+}
+
+test "act_batch: a safe batch with an unsure target gets one look by the stronger model" {
+    let unsure = batch_view([("target_0", 0.9), ("target_1", 0.55), ("target_2", 0.95)])
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [unsure.clone(), sure_form(), effect(0.9)] }) } {
+        let state = fresh_state()
+        assert act_batch(mut state, form_request())?.outcome is .Advanced { .. }
+        assert [r.model.slug() for r in Scene.asked()] == ["d1.3", "d1.3-ultra", "d1.3"]
+    }
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [unsure.clone(), unsure] }) } {
+        let state = fresh_state()
+        let result = act_batch(mut state, form_request())?
+        assert result.outcome == .NoEffect { seq: 10, reason: "low grounding confidence (The City field.)" }
+        assert result.applied_count == 0 && Scene.asked().len() == 2 && Scene.take_calls() == ["frame 7 true"]
+    }
+}
+
+test "act_batch: an absent target, a modal or a handoff trigger stops the whole batch" {
+    let absent = batch_view([("target_0", 0.9), ("target_1", 0.9)])
+    absent.push(box_reply("target_2", 0.1, 0.0))
+    let modal: Vec<NamedAnswer> = [noul("blocking_modal", 0.8), noul("still_loading", 0.0), gate("none", 0.9)]
+    let login: Vec<NamedAnswer> = [noul("blocking_modal", 0.0), noul("still_loading", 0.0), gate("login", 0.9)]
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: [plain_frame(10, 0)], replies: [absent, modal, login] }) } {
+        let state = fresh_state()
+        let missing = act_batch(mut state, form_request())?
+        assert missing.outcome == .NoEffect { seq: 10, reason: "referent not found (The PIN field.)" } && missing.grounded_count == 2
+        assert act_batch(mut state, form_request())?.outcome is .Unexpected { modal_detected: true, .. }
+        assert act_batch(mut state, form_request())?.outcome is .Blocked { trigger: .Login, handoff_requested: true, .. }
+        assert Scene.take_calls().len() == 4
+    }
+}
+
+test "act_batch: takes 1 to 8 steps that can be verified, within the budget" {
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing() }) } {
+        let state = fresh_state()
+        let one = form_request().steps[0].clone()
+        let nine: Vec<BatchStep> = []
+        for _ in 0..9 { nine.push(one.clone()) }
+        let unaimed = BatchStep { referent: "", action: .Click {} }
+        let refused: Vec<Vec<BatchStep>> = [[], nine, [one, unaimed]]
+        for steps in refused {
+            assert (try act_batch(mut state, ActBatchRequest { steps: steps.clone(), ..form_request() })) is .Err(.InvalidInput { .. })
+        }
+        assert (try act_batch(mut state, ActBatchRequest { expect: " ", ..form_request() })) is .Err(.InvalidInput { .. })
+        assert state.steps_used == 0
+        let spent = ExecutorState.new(Thresholds {}, Budget { max_steps: 0 })
+        assert (try act_batch(mut spent, form_request())) is .Err(.BudgetExhausted { .. })
+        assert Scene.take_calls().is_empty()
     }
 }

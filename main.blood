@@ -1,5 +1,5 @@
-/// The `skybleed` program: takes one verified step in a window of an argos session, verifies that a task is done, or
-/// serves both to MCP clients.
+/// The `skybleed` program: takes verified steps in a window of an argos session, verifies that a task is done, keeps
+/// and replays plans, or serves all that to MCP clients.
 namespace skybleed
 
 priv const EXIT_FAILURE: u8 = 1
@@ -9,7 +9,7 @@ pub fn version() -> str {
     "0.0.1"
 }
 
-/// Exits 0 when the step advanced or the claim is verified, 1 when not or on a failure, 2 on bad usage.
+/// Exits 0 when the step advanced, the claim is verified, or the plan is written or completed, 1 when not or on a failure, 2 on bad usage.
 pub fn main() -> u8
     needs {
         std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Unix, std.sys.Net,
@@ -29,11 +29,16 @@ pub fn main() -> u8
             return EXIT_USAGE
         }
     }
-    let .Some(api_key) = liquid_api_key_from_env() else { return report_failure(.Decider { err: .MissingApiKey }) }
     let (socket, endpoint) = match command {
-        .Act { socket, endpoint, .. } | .Mcp { socket, endpoint, .. } => (socket.clone(), endpoint.clone())
+        .Act { socket, endpoint, .. } | .ActBatch { socket, endpoint, .. } | .Replay { socket, endpoint, .. }
+            | .Mcp { socket, endpoint, .. } => (socket.clone(), endpoint.clone())
         .Done { socket, .. } => (socket.clone(), LIQUID_ENDPOINT.clone())
+        // This one needs neither a session nor a key.
+        .CompilePlan { name, traces, out, done_claim, done_evidence_box } => {
+            return write_plan(name, traces, out, done_claim, done_evidence_box)
+        }
     }
+    let .Some(api_key) = liquid_api_key_from_env() else { return report_failure(.Decider { err: .MissingApiKey }) }
     provide {
         std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()), bwl.ScmSys,
         Decider.Liquid(api_key, endpoint)
@@ -67,6 +72,24 @@ priv fn run_command(command: CliCommand) -> u8
                 }
                 printed
             }
+            .ActBatch { trace: trace_path, win_id, steps_json, expect, risk, .. } => {
+                let request = ActBatchRequest { win_id, steps: load_batch_steps(steps_json)?, expect: expect.clone(), risk }
+                let state = ExecutorState.new(Thresholds {}, Budget {})
+                let .Some(path) = trace_path else { return print_batch(act_batch(mut state, request)?) }
+                let (result, trace) = traced_batch(mut state, request)?
+                let printed = print_batch(result)
+                append_trace(path, trace)?
+                printed
+            }
+            .Replay { trace: trace_path, win_id, plan: plan_path, non_visual_verified, .. } => {
+                let plan = load_plan(plan_path)?
+                let state = ExecutorState.new(Thresholds {}, Budget {})
+                let result = replay_plan(mut state, win_id, plan, trace_path, non_visual_verified)?
+                print_out("${std.json.encode(result)}\n", if result.completed { 0 } else { EXIT_FAILURE })
+            }
+            .CompilePlan { name, traces, out, done_claim, done_evidence_box } => {
+                write_plan(name, traces, out, done_claim, done_evidence_box)
+            }
             .Done { request, .. } => {
                 let state = ExecutorState.new(Thresholds {}, Budget {})
                 let result = verify_done(mut state, request)?
@@ -86,6 +109,24 @@ priv fn run_command(command: CliCommand) -> u8
             std.sys.Stdio.eprintln("skybleed: $message")
             EXIT_FAILURE
         }
+        e => report_failure(e)
+    }
+}
+
+priv fn print_batch(result: ActBatchResult) -> u8 needs { std.sys.Stdio } {
+    print_out("${std.json.encode(result)}\n", if result.outcome is .Advanced { .. } { 0 } else { EXIT_FAILURE })
+}
+
+/// Compiles the traces at `traces` to a plan at `out`, and tells how many of them it took.
+priv fn write_plan(name: str, traces: str, out: str, done_claim: Option<str>, done_evidence_box: Option<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs }
+{
+    try {
+        let recorded = load_traces(traces)?
+        let plan = compile_plan_from_traces(name, recorded, done_claim, done_evidence_box)?
+        save_plan(out, plan)?
+        print_out("plan '$name': ${plan.steps.len()} steps of ${recorded.len()} traces\n", 0)
+    } catch {
         e => report_failure(e)
     }
 }

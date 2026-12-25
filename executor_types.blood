@@ -1,6 +1,27 @@
-/// Public contracts for `skybleed` v0 `act()` verified micro-step executor, deterministic guards,
+/// Public contracts for `skybleed` verified micro-step & batch executor, deterministic guards,
 /// budgets, and JSONL traces.
 namespace skybleed
+
+/// Action risk tier governing model tier, threshold strictness, retry policy, and handoff rules.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum RiskTier {
+    /// Reversible navigation, focus, scroll, or non-destructive edits.
+    Safe
+    /// Irreversible or sensitive action (payment, delete, submit, send, permissions):
+    /// requires `d1.3-ultra` or human handoff and is NEVER auto-retried.
+    Commit
+}
+
+/// Concrete input action targeting the grounded visual referent (or focused window for key/type).
+@derive(std.Json, std.Eq, std.Show)
+pub enum Action {
+    Click { button: str = "left", clicks: u32 = 1 }
+    DoubleClick { button: str = "left" }
+    Move
+    Scroll { dx: f64 = 0.0, dy: f64 = 0.0 }
+    Type { text: str, redact: bool = false }
+    Key { key: str, mods: Vec<str> = [] }
+}
 
 /// Human handoff triggers classified by `Decider` `choice` head.
 @derive(Copy, std.Json, std.Eq, std.Show)
@@ -60,7 +81,40 @@ pub struct ActRequest {
     pub request_handoff_on_block: bool = true
 }
 
-/// Typed outcome returned by `act()`.
+/// One target+action element inside a multi-field `act_batch()` burst.
+@derive(std.Json, std.Eq, std.Show)
+pub struct BatchStep {
+    pub referent: str
+    pub action: Action
+}
+
+/// Request to ground 2..8 targets in ONE `Decider` call and execute them atomically via `argos` `input_batch`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActBatchRequest {
+    pub win_id: u64
+    pub step_id: str = ""
+    pub steps: Vec<BatchStep>
+    pub expect: str
+    pub risk: RiskTier = .Safe
+    pub ignore_rects: Vec<Rect> = []
+    pub quiet_ms: u64 = 250
+    pub idle_timeout_ms: u64 = 3000
+    pub request_handoff_on_block: bool = true
+}
+
+/// Summary returned by `act_batch()`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActBatchResult {
+    pub outcome: Outcome
+    pub grounded_count: u64
+    pub applied_count: u64
+    pub decider_calls: u32
+    pub total_tokens: u64
+    pub total_cost_usd: f64
+    pub elapsed_ms: u64
+}
+
+/// Typed outcome returned by `act()` and `act_batch()`.
 @derive(std.Json, std.Eq, std.Show)
 pub enum Outcome {
     Advanced { seq: u64, confidence: f64, evidence: str }
@@ -88,13 +142,16 @@ pub struct LoopKey {
     pub post_tile_hash: str
 }
 
-/// Structured JSONL trace record emitted for every `act()` execution; doubles as an offline eval fixture.
+/// Structured JSONL trace record emitted for every `act()` execution; doubles as an offline eval
+/// fixture and plan-cache source.
 @derive(std.Json, std.Eq, std.Show)
 pub struct ActTrace {
     pub timestamp_ms: u64
     pub win_id: u64
     pub step_id: str
     pub referent: str
+    pub action: Option<Action> = .None
+    pub expect: str = ""
     pub risk: RiskTier
     pub pre_seq: u64
     pub post_seq: u64
@@ -122,8 +179,10 @@ pub struct ActTrace {
 pub struct DoneRequest {
     pub win_id: u64
     pub claim: str
-    /// Optional `text` extraction question for verifiable visual evidence (e.g. confirmation ID).
+    /// Optional `text` extraction question (for text present in state).
     pub evidence_question: Option<str> = .None
+    /// Optional visual `box` referent proving visible completion evidence (e.g. confirmation banner).
+    pub evidence_box: Option<str> = .None
     /// Optional non-visual verification check supplied by caller (e.g. exit code / HTTP status).
     pub non_visual_verified: bool = false
     pub ignore_rects: Vec<Rect> = []
@@ -138,6 +197,7 @@ pub struct DoneResult {
     pub seq: u64
     pub ultra_prob: f64
     pub extracted_evidence: Option<str>
+    pub evidence_box_found: Option<f64> = .None
     pub reason: str
 }
 

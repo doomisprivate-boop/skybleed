@@ -8,7 +8,11 @@ pub fn cli_usage() -> str {
 
       act --socket PATH --win ID --referent TEXT --action ACTION --expect TEXT [--risk safe|commit]
           [--text STR] [--redact] [--key KEY] [--mods MOD,MOD] [--dx N] [--dy N] [--trace PATH] [--endpoint URL]
-      done --socket PATH --win ID --claim TEXT [--evidence-question TEXT] [--non-visual-ok]
+      act-batch --socket PATH --win ID --steps-json FILE --expect TEXT [--risk safe|commit] [--trace PATH]
+          [--endpoint URL]
+      done --socket PATH --win ID --claim TEXT [--evidence-question TEXT] [--evidence-box TEXT] [--non-visual-ok]
+      compile-plan --name NAME --traces FILE --out FILE [--done-claim TEXT] [--done-evidence-box TEXT]
+      replay --socket PATH --win ID --plan FILE [--trace PATH] [--non-visual-ok] [--endpoint URL]
       mcp --socket PATH [--trace PATH] [--endpoint URL]
 
     ACTION is click, double-click, move, scroll, type or key. The socket is the agent.sock of an argos session. type and
@@ -16,7 +20,13 @@ pub fn cli_usage() -> str {
     the journal. --non-visual-ok says that you verified the claim elsewhere. --trace appends one JSON line for each step.
     The key of the Liquid API is read from LIQUID_API_KEY.
 
-    act and done exit with 0 when the step advanced or the claim is verified, with 1 when not, and with 2 on bad usage.
+    act-batch takes 1 to 8 steps from a JSON file, such as
+    [{"referent":"The Name field.","action":{"Type":{"text":"Ada"}}},{"referent":"","action":{"Key":{"key":"Tab"}}}]
+    compile-plan makes a plan of the steps in a trace that advanced, except batches, and replay takes its steps again
+    until one does not advance.
+
+    act, act-batch, done and replay exit with 0 when the step advanced, the claim is verified or the plan completed, with
+    1 when not, and with 2 on bad usage.
     """
 }
 
@@ -24,7 +34,10 @@ pub fn cli_usage() -> str {
 @derive(std.Eq, std.Show)
 pub enum CliCommand {
     Act { socket: str, trace: Option<str>, endpoint: str, request: ActRequest }
+    ActBatch { socket: str, trace: Option<str>, endpoint: str, win_id: u64, steps_json: str, expect: str, risk: RiskTier }
     Done { socket: str, request: DoneRequest }
+    CompilePlan { name: str, traces: str, out: str, done_claim: Option<str>, done_evidence_box: Option<str> }
+    Replay { socket: str, trace: Option<str>, endpoint: str, win_id: u64, plan: str, non_visual_verified: bool }
     Mcp { socket: str, trace: Option<str>, endpoint: str }
 }
 
@@ -38,12 +51,37 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { SkybleedError } {
     let options = scan_options(args[1..args.len()])?
     let command = match name {
         "act" => parse_act(mut options)?
+        "act-batch" => .ActBatch {
+            socket: required(mut options, "--socket")?,
+            trace: options.remove("--trace"),
+            endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
+            win_id: parse_id(required(mut options, "--win")?)?,
+            steps_json: required(mut options, "--steps-json")?,
+            expect: required(mut options, "--expect")?,
+            risk: parse_risk(options.remove("--risk") ?? "safe")?,
+        }
+        "compile-plan" => .CompilePlan {
+            name: required(mut options, "--name")?,
+            traces: required(mut options, "--traces")?,
+            out: required(mut options, "--out")?,
+            done_claim: options.remove("--done-claim"),
+            done_evidence_box: options.remove("--done-evidence-box"),
+        }
+        "replay" => .Replay {
+            socket: required(mut options, "--socket")?,
+            trace: options.remove("--trace"),
+            endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
+            win_id: parse_id(required(mut options, "--win")?)?,
+            plan: required(mut options, "--plan")?,
+            non_visual_verified: options.remove("--non-visual-ok").is_some(),
+        }
         "done" => CliCommand.Done {
             socket: required(mut options, "--socket")?,
             request: DoneRequest {
                 win_id: parse_id(required(mut options, "--win")?)?,
                 claim: required(mut options, "--claim")?,
                 evidence_question: options.remove("--evidence-question"),
+                evidence_box: options.remove("--evidence-box"),
                 non_visual_verified: options.remove("--non-visual-ok").is_some(),
             },
         }
@@ -109,7 +147,8 @@ priv fn scan_options(args: [str]) -> Map<str, str> fails { SkybleedError } {
                 ""
             }
             "--socket" | "--win" | "--referent" | "--action" | "--expect" | "--risk" | "--text" | "--key" | "--mods" | "--dx"
-            | "--dy" | "--trace" | "--endpoint" | "--claim" | "--evidence-question" => match given {
+            | "--dy" | "--trace" | "--endpoint" | "--claim" | "--evidence-question" | "--evidence-box" | "--steps-json"
+            | "--name" | "--traces" | "--out" | "--done-claim" | "--done-evidence-box" | "--plan" => match given {
                 .Some(value) => value.clone()
                 .None => {
                     if i == args.len() {
@@ -203,6 +242,12 @@ priv fn build_action(p: ActionParts) -> Action fails { SkybleedError } {
         }
         _ => fail invalid("unknown action '$kind', expected click, double-click, move, scroll, type or key")
     }
+}
+
+/// Reads the steps of a batch from the JSON file at `path`.
+priv fn load_batch_steps(path: str) -> Vec<BatchStep> needs { std.sys.Fs } fails { SkybleedError } {
+    let text = read_input(path)?
+    std.json.decode<Vec<BatchStep>>(text) catch { bad => fail invalid("'$path': ${bad.format()}") }
 }
 
 /// What a step came to, for the caller to decide on.

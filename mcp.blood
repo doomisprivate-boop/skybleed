@@ -1,4 +1,4 @@
-/// The `skybleed mcp` server: `act` and `verify_done` as tools over [[ArgosTransport]] and [[Decider]].
+/// The `skybleed mcp` server: `act`, `act_batch`, `replay_plan` and `verify_done` as tools over [[ArgosTransport]] and [[Decider]].
 namespace skybleed
 
 @derive(std.Json)
@@ -22,10 +22,44 @@ priv struct McpActArgs {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct McpBatchStep {
+    referent: str
+    action: str
+    text: Option<str> = .None
+    redact: bool = false
+    key: Option<str> = .None
+    mods: Vec<str> = []
+    dx: Option<f64> = .None
+    dy: Option<f64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpBatchArgs {
+    win_id: u64
+    steps: Vec<McpBatchStep>
+    expect: str
+    risk: str
+    ignore_rects: Vec<Rect> = []
+    step_id: str = ""
+    request_handoff_on_block: bool = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpReplayArgs {
+    win_id: u64
+    plan_path: str
+    non_visual_verified: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct McpDoneArgs {
     win_id: u64
     claim: str
     evidence_question: Option<str> = .None
+    evidence_box: Option<str> = .None
     non_visual_verified: bool = false
     ignore_rects: Vec<Rect> = []
 }
@@ -46,10 +80,35 @@ priv const ACT_SCHEMA: str = r#"{"type":"object","properties":{
 "request_handoff_on_block":{"type":"boolean","default":true,"description":"Call a human when the step is blocked."}
 },"required":["win_id","referent","action","expect","risk"],"additionalProperties":false}"#
 
+priv const BATCH_SCHEMA: str = r#"{"type":"object","properties":{
+"win_id":{"type":"integer","minimum":1,"description":"Window ID in the argos session."},
+"steps":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
+"referent":{"type":"string","description":"What to act on, as it looks now. Empty for type and key into what has the focus by then."},
+"action":{"type":"string","enum":["click","double-click","move","scroll","type","key"]},
+"text":{"type":"string","description":"Text of type. It is added at the caret."},
+"redact":{"type":"boolean","default":false,"description":"Keep the text of type away from the model, the journal and the trace."},
+"key":{"type":"string","description":"Key of key, such as Tab."},
+"mods":{"type":"array","items":{"type":"string"},"description":"Modifiers held around key: Ctrl, Shift, Alt, Super."},
+"dx":{"type":"number"},"dy":{"type":"number","description":"Of scroll. Positive is down."}
+},"required":["referent","action"],"additionalProperties":false}},
+"expect":{"type":"string","description":"What must be visible after all steps, as a yes or no question: Do the three fields show Ada, Lovelace and London?"},
+"risk":{"type":"string","enum":["safe","commit"],"description":"commit when any step cannot be undone: pay, delete, submit, send, grant."},
+"ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false},"description":"Window-local rectangles whose changes count for nothing: clocks, carets, spinners."},
+"step_id":{"type":"string","description":"Your name for this batch. The same batch with the same effect twice is refused as a loop."},
+"request_handoff_on_block":{"type":"boolean","default":true,"description":"Call a human when the batch is blocked."}
+},"required":["win_id","steps","expect","risk"],"additionalProperties":false}"#
+
+priv const REPLAY_SCHEMA: str = r#"{"type":"object","properties":{
+"win_id":{"type":"integer","minimum":1,"description":"Window ID in the argos session."},
+"plan_path":{"type":"string","description":"File of a plan that skybleed compile-plan wrote."},
+"non_visual_verified":{"type":"boolean","default":false,"description":"True only when you verify the plan's claim by other means, such as an exit code."}
+},"required":["win_id","plan_path"],"additionalProperties":false}"#
+
 priv const DONE_SCHEMA: str = r#"{"type":"object","properties":{
 "win_id":{"type":"integer","minimum":1,"description":"Window ID in the argos session."},
 "claim":{"type":"string","description":"What is done, as a yes or no question about the window."},
 "evidence_question":{"type":"string","description":"A text to read from the window as evidence: The order confirmation number."},
+"evidence_box":{"type":"string","description":"Something visible as evidence, as it looks: The green 'Order placed' banner."},
 "non_visual_verified":{"type":"boolean","default":false,"description":"True only when you verified the claim by other means, such as an exit code."},
 "ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false}}
 },"required":["win_id","claim"],"additionalProperties":false}"#
@@ -60,20 +119,32 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         "Do one step in a window and verify it. Outcomes: Advanced (expect is met), NoEffect (referent not found or nothing changed), Unexpected (something else happened, or a modal or loading page was in the way), Blocked (a human must act), Stale (the window changed first, nothing was done). Nothing is retried for you.",
         mcp.Schema.parse(ACT_SCHEMA)?,
     )
+    let batch_tool = mcp.Tool.new(
+        "act_batch",
+        "Do up to 8 steps in a window at one go and verify them together, such as filling in a form. All referents must be visible before the first step. Outcomes are those of act. applied_count counts input events; type into a referent takes two.",
+        mcp.Schema.parse(BATCH_SCHEMA)?,
+    )
+    let replay_tool = mcp.Tool.new(
+        "replay_plan",
+        "Take the verified steps of a stored plan again, and verify its claim. Stops at the first step that does not advance and names it in failed_at. A verified claim ends the task and renews the budgets.",
+        mcp.Schema.parse(REPLAY_SCHEMA)?,
+    )
     let done_tool = mcp.Tool.new(
         "verify_done",
-        "Verify that a task is done. Needs visible evidence through evidence_question, or your own check through non_visual_verified. A verified claim ends the task and renews the budgets.",
+        "Verify that a task is done. Needs visible evidence through evidence_box or evidence_question, or your own check through non_visual_verified. A verified claim ends the task and renews the budgets.",
         mcp.Schema.parse(DONE_SCHEMA)?,
     )
     mcp.Catalog.new(tools: [
         act_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
+        batch_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
+        replay_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
         done_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
     ])?
 }
 
 priv fn mcp_session() -> mcp.Session fails { mcp.Error } {
     let settings = mcp.Session.Config {
-        instructions: .Some("skybleed does single verified steps in the windows of one argos session. Describe what you see, one act at a time, and finish with verify_done."),
+        instructions: .Some("skybleed does single verified steps in the windows of one argos session. Describe what you see, one act or act_batch at a time, and finish with verify_done."),
         ..mcp.Session.Config.new("skybleed", version())
     }
     mcp.Session.new(move settings, mcp_catalog()?)?
@@ -99,6 +170,8 @@ priv fn run_mcp_tool(mut state: ExecutorState, trace_path: Option<str>, name: st
     try {
         match name {
             "act" => mcp_act(mut state, trace_path, decode_args(args)?)?
+            "act_batch" => mcp_act_batch(mut state, trace_path, decode_args(args)?)?
+            "replay_plan" => mcp_replay(mut state, trace_path, decode_args(args)?)?
             "verify_done" => mcp_done(mut state, decode_args(args)?)?
             _ => mcp.Tool.Result.error("unknown tool '$name'")
         }
@@ -130,7 +203,37 @@ priv fn mcp_act(mut state: ExecutorState, trace_path: Option<str>, a: McpActArgs
         ignore_rects: a.ignore_rects.clone(),
         request_handoff_on_block: a.request_handoff_on_block,
     })?
-    let report = ActReport.of(trace)
+    report_step(trace_path, trace, ActReport.of(trace))?
+}
+
+priv fn mcp_act_batch(mut state: ExecutorState, trace_path: Option<str>, a: McpBatchArgs) -> mcp.Tool.Result
+    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+    fails { SkybleedError, mcp.Error }
+{
+    let steps: Vec<BatchStep> = []
+    for s in a.steps {
+        let action = build_action(ActionParts {
+            kind: s.action.clone(), text: s.text.clone(), redact: s.redact, key: s.key.clone(), mods: s.mods.clone(), dx: s.dx, dy: s.dy,
+        })?
+        steps.push(BatchStep { referent: s.referent.clone(), action })
+    }
+    let (result, trace) = traced_batch(mut state, ActBatchRequest {
+        win_id: a.win_id,
+        step_id: a.step_id.clone(),
+        steps,
+        expect: a.expect.clone(),
+        risk: parse_risk(a.risk)?,
+        ignore_rects: a.ignore_rects.clone(),
+        request_handoff_on_block: a.request_handoff_on_block,
+    })?
+    report_step(trace_path, trace, result)?
+}
+
+/// Writes the trace of a step and returns its `report`.
+priv fn report_step<R: std.Json>(trace_path: Option<str>, trace: ActTrace, report: R) -> mcp.Tool.Result
+    needs { std.sys.Fs }
+    fails { mcp.Error }
+{
     if trace_path is .Some(path) {
         append_trace(path, trace) catch {
             // The step stands, so the client must learn of it all the same.
@@ -138,6 +241,17 @@ priv fn mcp_act(mut state: ExecutorState, trace_path: Option<str>, a: McpActArgs
         }
     }
     mcp.Tool.Result.structured(report)?
+}
+
+priv fn mcp_replay(mut state: ExecutorState, trace_path: Option<str>, a: McpReplayArgs) -> mcp.Tool.Result
+    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+    fails { SkybleedError, mcp.Error }
+{
+    let result = replay_plan(mut state, a.win_id, load_plan(a.plan_path)?, trace_path, a.non_visual_verified)?
+    if result.done is .Some(done) && done.verified {
+        state = ExecutorState.new(state.thresholds, state.budget)
+    }
+    mcp.Tool.Result.structured(result)?
 }
 
 priv fn mcp_done(mut state: ExecutorState, a: McpDoneArgs) -> mcp.Tool.Result
@@ -148,6 +262,7 @@ priv fn mcp_done(mut state: ExecutorState, a: McpDoneArgs) -> mcp.Tool.Result
         win_id: a.win_id,
         claim: a.claim.clone(),
         evidence_question: a.evidence_question.clone(),
+        evidence_box: a.evidence_box.clone(),
         non_visual_verified: a.non_visual_verified,
         ignore_rects: a.ignore_rects.clone(),
     })?

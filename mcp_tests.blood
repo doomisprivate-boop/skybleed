@@ -1,4 +1,4 @@
-/// Tests of the MCP server: the protocol and both tools over a scripted window and model.
+/// Tests of the MCP server: the protocol and the tools over a scripted window and model.
 namespace skybleed
 
 priv const MCP_INITIALIZE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
@@ -39,13 +39,15 @@ priv fn ready_session(mut state: ExecutorState) -> mcp.Session
     session
 }
 
-test "mcp: lists act and verify_done" {
+test "mcp: lists its tools" {
     provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing() }) } {
         let state = fresh_state()
         let session = ready_session(mut state)?
         let listed = mcp_exchange(mut state, .None, mut session, MCP_LIST)
         assert listed.contains("\"name\":\"act\"") && listed.contains("\"name\":\"verify_done\"")
         assert listed.contains("request_handoff_on_block") && listed.contains("evidence_question")
+        assert listed.contains("\"name\":\"act_batch\"") && listed.contains("\"name\":\"replay_plan\"")
+        assert listed.contains("\"evidence_box\"") && listed.contains("\"plan_path\"") && listed.contains("\"maxItems\":8")
     }
 }
 
@@ -114,5 +116,54 @@ test "mcp: bad arguments and failures are results the client can read" {
             let answer = call_tool(mut state, .None, mut session, "act", args)
             assert answer.contains("\"isError\":true") && answer.contains(said)
         }
+    }
+}
+
+test "mcp: act_batch returns its counts and writes a trace" {
+    let args = r#"{"win_id":7,"step_id":"b1","expect":"Filled?","risk":"safe","steps":[{"referent":"The Name field.","action":"type","text":"Ada"},{"referent":"","action":"key","key":"Tab"}]}"#
+    let replies: Vec<Vec<NamedAnswer>> = [batch_view([("target_0", 0.9)]), effect(0.95)]
+    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing(), replies }) } {
+        let state = fresh_state()
+        let session = ready_session(mut state)?
+        let answer = call_tool(mut state, .Some("/t.jsonl"), mut session, "act_batch", args)
+        assert answer.contains(r#""structuredContent":{"outcome":{"Advanced":"#)
+        assert answer.contains(r#""grounded_count":1,"applied_count":3,"decider_calls":2"#)
+        let traces = load_traces("/t.jsonl")?
+        assert traces.len() == 1 && traces[0].step_id == "b1" && traces[0].action is .None
+        for (bad, said) in [
+            (args.replace("\"Tab\"", "\"\""), "needs a key"),
+            (args.replace("\"text\"", "\"texts\""), "text"),
+            (r#"{"win_id":7,"expect":"Filled?","risk":"safe","steps":[]}"#, "from 1 to 8 steps"),
+        ] {
+            let refused = call_tool(mut state, .None, mut session, "act_batch", bad)
+            assert refused.contains("\"isError\":true") && refused.contains(said)
+        }
+    }
+}
+
+test "mcp: replay_plan runs a stored plan, and its verified claim ends the task" {
+    let plan = CachedPlan { name: "p", steps: [single("s1")], done_claim: .Some("Saved?"), done_evidence_box: .Some("The banner.") }
+    let done: Vec<NamedAnswer> = [noul("claim_met", 0.95), box_reply("evidence_box", 0.9, 0.9)]
+    let replies: Vec<Vec<NamedAnswer>> = [clear_view(0.9), effect(0.95), done]
+    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing(), replies }) } {
+        save_plan("/p.json", plan)?
+        let state = fresh_state()
+        let session = ready_session(mut state)?
+        let missing = call_tool(mut state, .None, mut session, "replay_plan", r#"{"win_id":7,"plan_path":"/none"}"#)
+        assert missing.contains("\"isError\":true") && missing.contains("cannot read '/none'")
+        let answer = call_tool(mut state, .Some("/t.jsonl"), mut session, "replay_plan", r#"{"win_id":7,"plan_path":"/p.json"}"#)
+        assert answer.contains(r#""structuredContent":{"completed":true,"executed_steps":1,"total_steps":1,"failed_at":null"#)
+        assert (state.steps_used, state.decider_calls_used) == (0, 0) && load_traces("/t.jsonl")?.len() == 1
+    }
+}
+
+test "mcp: verify_done takes visible evidence" {
+    let done: Vec<NamedAnswer> = [noul("claim_met", 0.95), box_reply("evidence_box", 0.9, 0.9)]
+    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing(), replies: [done] }) } {
+        let state = fresh_state()
+        let session = ready_session(mut state)?
+        let args = r#"{"win_id":7,"claim":"Placed?","evidence_box":"The green banner."}"#
+        let answer = call_tool(mut state, .None, mut session, "verify_done", args)
+        assert answer.contains(r#""structuredContent":{"verified":true"#) && answer.contains(r#""evidence_box_found":0.9"#)
     }
 }
