@@ -1,0 +1,687 @@
+/// The verified micro-step executor: grounds a referent, applies one input atomically, and has the effect verified.
+///
+/// What can be decided without a model is: budgets, stale frames, input without any effect, and loops.
+namespace skybleed
+
+/// Side of the tiles a frame is hashed in.
+priv const TILE: u32 = 8
+
+/// Grid of a [[QuantisedBox]] in pixels.
+priv const BOX_GRID: f64 = 16.0
+
+/// How many of the last steps the loop detector remembers.
+priv const LOOP_RING: u64 = 16
+
+/// Least `box` confidence on `d1.3` that is worth a second look by `d1.3-ultra`.
+priv const ESCALATE_FROM: f64 = 0.50
+
+/// Least `found` of a `text` answer that counts as evidence.
+priv const TEXT_FOUND_MIN: f64 = 0.50
+
+/// Longest quiet window between the click that focuses a field and the text.
+priv const FOCUS_QUIET_MS: u64 = 100
+
+/// What a task has used of its budget, and the last steps it took.
+@derive(std.Eq, std.Show)
+pub struct ExecutorState {
+    pub thresholds: Thresholds
+    pub budget: Budget
+    pub steps_used: u32 = 0
+    pub decider_calls_used: u32 = 0
+    /// When the wall-clock budget began, on the monotonic clock.
+    pub started_ms: u64
+    /// Oldest first.
+    pub loop_ring: Vec<LoopKey> = []
+}
+
+/// A new task, whose wall-clock budget begins now.
+pub fn ExecutorState.new(thresholds: Thresholds, budget: Budget) -> ExecutorState needs { std.sys.Clock } {
+    ExecutorState { thresholds, budget, started_ms: monotonic_ms() }
+}
+
+/// Fails unless the budget has room for another decision.
+priv fn ExecutorState.check_calls(s: ExecutorState) needs { std.sys.Clock } fails { SkybleedError } {
+    if s.decider_calls_used >= s.budget.max_decider_calls {
+        fail .BudgetExhausted { detail: "all ${s.budget.max_decider_calls} decider calls are used" }
+    }
+    if monotonic_ms().saturating_sub(s.started_ms) >= s.budget.max_wall_ms {
+        fail .BudgetExhausted { detail: "the ${s.budget.max_wall_ms} ms are over" }
+    }
+}
+
+/// Asks the model one state-billed question set, within the budget.
+priv fn ExecutorState.decide(mut s: ExecutorState, req: DecideRequest) -> DecideResponse
+    needs { Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    s.check_calls()?
+    s.decider_calls_used += 1
+    Decider.decide(req) catch { e => fail .Decider { err: e } }
+}
+
+/// Remembers `key`, and returns whether one of the last 16 steps had the same.
+pub fn ExecutorState.check_and_record_loop(mut s: ExecutorState, key: LoopKey) -> bool {
+    let seen = s.loop_ring.contains(key)
+    if s.loop_ring.len() >= LOOP_RING {
+        s.loop_ring = s.loop_ring.slice(1, s.loop_ring.len())
+    }
+    s.loop_ring.push(key.clone())
+    seen
+}
+
+priv fn argos_failed(e: ArgosClientError) -> SkybleedError {
+    SkybleedError.Argos { err: e.clone() }
+}
+
+// Frames.
+
+priv fn Rect.contains(r: Rect, x: i64, y: i64) -> bool {
+    let (left, top) = (r.x.to_i64(), r.y.to_i64())
+    x >= left && x < left + r.width.to_i64() && y >= top && y < top + r.height.to_i64()
+}
+
+/// Whether the two have a pixel in common.
+priv fn Rect.meets(a: Rect, b: Rect) -> bool {
+    a.x.to_i64() < b.x.to_i64() + b.width.to_i64()
+        && b.x.to_i64() < a.x.to_i64() + a.width.to_i64()
+        && a.y.to_i64() < b.y.to_i64() + b.height.to_i64()
+        && b.y.to_i64() < a.y.to_i64() + a.height.to_i64()
+}
+
+/// Whether `inner` lies within `outer`.
+priv fn Rect.holds(outer: Rect, inner: Rect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && inner.x.to_i64() + inner.width.to_i64() <= outer.x.to_i64() + outer.width.to_i64()
+        && inner.y.to_i64() + inner.height.to_i64() <= outer.y.to_i64() + outer.height.to_i64()
+}
+
+/// Hashes `frame` in tiles of 8x8 pixels, as 32 hex digits. Pixels within the window-local `ignore_rects` count for
+/// nothing, so a caret or a clock there never changes the hash.
+pub fn masked_tile_hash(frame: RawFrame, ignore_rects: Vec<Rect>) -> str {
+    let digests = std.bytes.Bytes.new()
+    digests.push_u32_le(frame.width)
+    digests.push_u32_le(frame.height)
+    let stride = frame.width.to_u64() * 4
+    let tile = std.bytes.Bytes.new()
+    let top: u32 = 0
+    while top < frame.height {
+        let height = std.num.min(TILE, frame.height - top)
+        let left: u32 = 0
+        while left < frame.width {
+            let width = std.num.min(TILE, frame.width - left)
+            let place = Rect { x: frame.origin_x + left.to_i32(), y: frame.origin_y + top.to_i32(), width, height }
+            let masks = [r for r in ignore_rects if r.meets(place)]
+            tile.clear()
+            for row in 0..height {
+                let start = (top + row).to_u64() * stride + left.to_u64() * 4
+                if masks.is_empty() {
+                    tile.push_bytes(frame.rgba[start..start + width.to_u64() * 4])
+                    continue
+                }
+                for column in 0..width {
+                    let (x, y) = (place.x.to_i64() + column.to_i64(), place.y.to_i64() + row.to_i64())
+                    if masks.find_index({ r => r.contains(x, y) }) is .None {
+                        let at = start + column.to_u64() * 4
+                        tile.push_bytes(frame.rgba[at..at + 4])
+                    }
+                }
+            }
+            digests.push_bytes(std.hash.blake3(tile))
+            left += width
+        }
+        top += height
+    }
+    let digest = std.hash.blake3(digests)
+    std.enc.hex_str(digest[0..16])
+}
+
+/// The 16-pixel grid cells in which the edges of `b` lie on a `width` by `height` frame.
+pub fn quantise_box(b: NormBox, width: u32, height: u32) -> QuantisedBox {
+    QuantisedBox {
+        left_q: grid_cell(b.left, width),
+        top_q: grid_cell(b.top, height),
+        right_q: grid_cell(b.right, width),
+        bottom_q: grid_cell(b.bottom, height),
+    }
+}
+
+priv fn grid_cell(edge: f64, length: u32) -> i32 {
+    std.f64.floor(edge * length.to_f64() / BOX_GRID).to_i32()
+}
+
+priv fn check_raw_frame(frame: RawFrame) fails { SkybleedError } {
+    let pixels = frame.width.to_u64() * frame.height.to_u64()
+    if pixels == 0 || frame.rgba.len() != pixels * 4 {
+        fail .Encode { detail: "a frame of ${frame.width}x${frame.height} with ${frame.rgba.len()} bytes" }
+    }
+}
+
+priv fn capture(win_id: u64) -> RawFrame needs { ArgosTransport } fails { SkybleedError } {
+    let frame = ArgosTransport.read_frame(win_id, true) catch { e => fail argos_failed(e) }
+    check_raw_frame(frame)?
+    frame
+}
+
+priv fn png_of(frame: RawFrame) -> ImageBlob fails { SkybleedError } {
+    let png = image.png_encode(image.Image { w: frame.width, h: frame.height, pixels: frame.rgba.clone() }) catch {
+        e => fail .Encode { detail: "a frame of ${frame.width}x${frame.height}: $e" }
+    }
+    ImageBlob { media_type: "image/png", bytes: move png }
+}
+
+// Questions and answers. The words are those of the Phase 0 evaluation, which the thresholds rest on.
+
+priv fn ask_noul(name: str, instructions: str) -> NamedQuestion {
+    NamedQuestion { name: name.clone(), question: .Noul { instructions: instructions.clone() } }
+}
+
+priv fn modal_question() -> NamedQuestion {
+    ask_noul("blocking_modal", "Is a blocking modal dialog or cookie banner currently covering the page?")
+}
+
+priv fn handoff_question() -> NamedQuestion {
+    let options: Vec<ChoiceOption> = [
+        ChoiceOption { name: "none", description: "No handoff trigger visible" },
+        ChoiceOption { name: "login", description: "Login or password sign-in prompt" },
+        ChoiceOption { name: "captcha", description: "CAPTCHA or bot challenge" },
+        ChoiceOption { name: "twofa", description: "Two-factor or OTP verification prompt" },
+        ChoiceOption { name: "payment", description: "Payment or credit card checkout form" },
+        ChoiceOption { name: "permission", description: "OS or OAuth permission confirmation dialog" },
+    ]
+    NamedQuestion {
+        name: "handoff_gate",
+        question: .Choice { instructions: "Which human handoff trigger is currently visible on screen?", options },
+    }
+}
+
+priv fn find_answer(reply: DecideResponse, name: str) -> Answer fails { SkybleedError } {
+    for given in reply.answers {
+        if given.name == name {
+            return given.answer.clone()
+        }
+    }
+    fail .Decider { err: .Decode { detail: "no answer to '$name'" } }
+}
+
+priv fn wrong_answer(name: str) -> SkybleedError {
+    SkybleedError.Decider { err: .Decode { detail: "the answer to '$name' is of another type" } }
+}
+
+priv fn noul_answer(reply: DecideResponse, name: str) -> f64 fails { SkybleedError } {
+    let .Noul { prob } = find_answer(reply, name)? else { fail wrong_answer(name) }
+    prob
+}
+
+/// The text read for `name`, or `.None` when there was none to read.
+priv fn text_answer(reply: DecideResponse, name: str) -> Option<str> fails { SkybleedError } {
+    let .Text { text, found } = find_answer(reply, name)? else { fail wrong_answer(name) }
+    if text is .Some(read) && found >= TEXT_FOUND_MIN && !read.trim().is_empty() {
+        return .Some(read.clone())
+    }
+    .None
+}
+
+/// What stands in the way of the next step, as the model sees it.
+@derive(Copy)
+priv struct Gate {
+    trigger: HandoffTrigger
+    confidence: f64
+}
+
+priv fn handoff_answer(reply: DecideResponse) -> Gate fails { SkybleedError } {
+    let .Choice { choice, confidence, .. } = find_answer(reply, "handoff_gate")? else { fail wrong_answer("handoff_gate") }
+    let trigger: HandoffTrigger = match choice {
+        "none" => .None
+        "login" => .Login
+        "captcha" => .Captcha
+        "twofa" => .TwoFa
+        "payment" => .Payment
+        "permission" => .Permission
+        _ => fail .Decider { err: .Decode { detail: "'handoff_gate' chose '$choice'" } }
+    }
+    Gate { trigger, confidence }
+}
+
+/// Whether the model is sure enough that a human must act.
+priv fn Gate.closed(g: Gate, t: Thresholds) -> bool {
+    g.trigger != .None && g.confidence >= t.handoff_min
+}
+
+priv fn trigger_name(trigger: HandoffTrigger) -> str {
+    match trigger {
+        .None => "no handoff"
+        .Login => "a login"
+        .Captcha => "a CAPTCHA"
+        .TwoFa => "a two-factor prompt"
+        .Payment => "a payment"
+        .Permission => "a permission"
+    }
+}
+
+// Acting.
+
+/// The action in words for the model and for people. Text to redact stays out of it.
+priv fn describe_action(req: ActRequest) -> str {
+    let what = match req.action {
+        .Click { button, clicks } => if clicks == 1 { "${button} click" } else { "$clicks ${button} clicks" }
+        .DoubleClick { button } => "${button} double click"
+        .Move => "move the pointer"
+        .Scroll { dx, dy } => "scroll by $dx, $dy"
+        .Type { redact: true, .. } => "type a secret"
+        .Type { text, .. } => "type ${std.json.encode(text)}"
+        .Key { key, mods } => {
+            let chord = mods.clone()
+            chord.push(key.clone())
+            "press ${std.text.join(chord, "+")}"
+        }
+    }
+    if req.referent.is_empty() { what } else { "$what on ${req.referent}" }
+}
+
+priv fn check_act_request(req: ActRequest) fails { SkybleedError } {
+    if req.expect.trim().is_empty() {
+        fail .InvalidInput { detail: "'expect' is empty, so nothing could be verified" }
+    }
+    if req.action is .Click { .. } | .DoubleClick { .. } | .Move | .Scroll { .. } && req.referent.trim().is_empty() {
+        fail .InvalidInput { detail: "a pointer action needs a 'referent'" }
+    }
+}
+
+/// The record of a step of which nothing is known yet.
+priv fn blank_trace(req: ActRequest) -> ActTrace needs { std.sys.Clock } {
+    ActTrace {
+        timestamp_ms: std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64(),
+        win_id: req.win_id,
+        step_id: req.step_id.clone(),
+        referent: req.referent.clone(),
+        risk: req.risk,
+        pre_seq: 0,
+        post_seq: 0,
+        pre_tile_hash: "",
+        post_tile_hash: "",
+        grounded_box: .None,
+        box_found: 0.0,
+        box_confidence: 0.0,
+        click_x: .None,
+        click_y: .None,
+        damage_rect_count: 0,
+        postcond_prob: .None,
+        modal_prob: 0.0,
+        loading_prob: 0.0,
+        handoff_trigger: .None,
+        decider_calls: 0,
+        total_tokens: 0,
+        total_cost_usd: 0.0,
+        elapsed_ms: 0,
+        outcome: .NoEffect { seq: 0, reason: "" },
+    }
+}
+
+/// Counts a decision that was made for the step of `trace`.
+priv fn ActTrace.count(mut trace: ActTrace, reply: DecideResponse) {
+    trace.decider_calls += 1
+    trace.total_tokens += reply.input_tokens
+    trace.total_cost_usd += reply.cost_usd
+}
+
+/// Takes one verified micro-step: finds `req.referent`, applies `req.action` to it unless the window changed meanwhile,
+/// and has `req.expect` verified. Nothing is ever tried a second time; the caller decides from the [[Outcome]].
+///
+/// Fails `BudgetExhausted` before the input when no decision would be left to verify it, and `LoopDetected` when one of
+/// the last 16 steps already did the same with the same result.
+pub fn act(mut state: ExecutorState, req: ActRequest) -> (Outcome, ActTrace)
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    check_act_request(req)?
+    if state.steps_used >= state.budget.max_steps {
+        fail .BudgetExhausted { detail: "all ${state.budget.max_steps} steps are used" }
+    }
+    state.check_calls()?
+    state.steps_used += 1
+    let started_ms = monotonic_ms()
+    let trace = blank_trace(req)
+    let outcome = take_step(mut state, req, mut trace)?
+    trace.elapsed_ms = monotonic_ms().saturating_sub(started_ms)
+    trace.outcome = outcome.clone()
+    (outcome, trace)
+}
+
+/// Where the referent is.
+@derive(Copy)
+priv struct Grounded {
+    rect: NormBox
+    /// The middle of `rect`, window-local.
+    x: f64
+    y: f64
+}
+
+/// What the look before the action led to.
+priv enum Ready {
+    /// `.None` for keys and text that go to what has the focus.
+    Go { target: Option<Grounded> }
+    Stop { outcome: Outcome }
+}
+
+priv fn take_step(mut state: ExecutorState, req: ActRequest, mut trace: ActTrace) -> Outcome
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    let before = capture(req.win_id)?
+    let pre_seq = before.damage_seq
+    trace.pre_seq = pre_seq
+    trace.post_seq = pre_seq
+    trace.pre_tile_hash = masked_tile_hash(before, req.ignore_rects)
+    trace.post_tile_hash = trace.pre_tile_hash.clone()
+    let before_png = png_of(before)?
+
+    let target = match move look_before(mut state, req, before, before_png, mut trace)? {
+        .Stop { outcome } => return outcome
+        .Go { target } => target
+    }
+    // An action that could not be verified is not taken.
+    state.check_calls()?
+
+    match apply_action(req, target, pre_seq)? {
+        .Applied => ()
+        .Stale { expected_seq, actual_seq } => return .Stale { expected_seq, actual_seq }
+        .HumanLocked => return .Blocked {
+            seq: pre_seq,
+            trigger: .Permission,
+            handoff_requested: false,
+            confidence: 1.0,
+            detail: "human control locked",
+        }
+    }
+
+    let idle = ArgosTransport.wait_idle(req.win_id, req.quiet_ms, req.idle_timeout_ms, req.ignore_rects) catch {
+        e => fail argos_failed(e)
+    }
+    let damage = ArgosTransport.damage_rects(req.win_id, pre_seq) catch { e => fail argos_failed(e) }
+    let after = capture(req.win_id)?
+    trace.post_seq = after.damage_seq
+    trace.post_tile_hash = masked_tile_hash(after, req.ignore_rects)
+    trace.damage_rect_count = damage.rects.len()
+
+    let same_pixels = trace.post_tile_hash == trace.pre_tile_hash
+    if after.damage_seq == pre_seq || (same_pixels && !damage.outside(req.ignore_rects)) {
+        return .NoEffect { seq: after.damage_seq, reason: "zero damage after action" }
+    }
+    let key = LoopKey {
+        pre_tile_hash: trace.pre_tile_hash.clone(),
+        step_id: req.step_id.clone(),
+        qbox: match target {
+            .Some(t) => quantise_box(t.rect, before.width, before.height)
+            .None => QuantisedBox { left_q: 0, top_q: 0, right_q: 0, bottom_q: 0 }
+        },
+        post_tile_hash: trace.post_tile_hash.clone(),
+    }
+    if state.check_and_record_loop(key) {
+        fail .LoopDetected { step_id: req.step_id.clone() }
+    }
+    verify_effect(mut state, req, [before_png, png_of(after)?], after.damage_seq, idle.idle, mut trace)?
+}
+
+/// Whether anything was damaged that `ignore_rects` do not cover.
+priv fn DamageSince.outside(d: DamageSince, ignore_rects: Vec<Rect>) -> bool {
+    for damaged in d.rects {
+        if ignore_rects.find_index({ r => r.holds(damaged) }) is .None {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks that nothing is in the way and finds the referent, in one decision. When `d1.3` is unsure of a `Safe` target,
+/// `d1.3-ultra` looks at the same frame.
+priv fn look_before(mut state: ExecutorState, req: ActRequest, frame: RawFrame, png: ImageBlob, mut trace: ActTrace) -> Ready
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    let first: ModelTier = if req.risk is .Commit { .Ultra } else { .Small }
+    let ready = look_with(first, mut state, req, frame, png, mut trace)?
+    let unsure = first is .Small
+        && !req.referent.is_empty()
+        && trace.box_found >= state.thresholds.box_found_min
+        && trace.box_confidence >= ESCALATE_FROM
+        && trace.box_confidence < state.thresholds.box_conf_safe
+    // Only an unsure target is worth a second look: what stands in the way does so for either model.
+    if unsure && ready is .Stop { outcome: .NoEffect { .. } } {
+        return look_with(.Ultra, mut state, req, frame, png, mut trace)?
+    }
+    ready
+}
+
+priv fn look_with(
+    model: ModelTier,
+    mut state: ExecutorState,
+    req: ActRequest,
+    frame: RawFrame,
+    png: ImageBlob,
+    mut trace: ActTrace,
+) -> Ready
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    let questions: Vec<NamedQuestion> = [
+        modal_question(),
+        ask_noul("still_loading", "Is the page showing a loading spinner or skeleton placeholder?"),
+        handoff_question(),
+    ]
+    let aims = !req.referent.is_empty()
+    if aims {
+        questions.push(NamedQuestion { name: "target_box", question: .Box { instructions: req.referent.clone() } })
+    }
+    let reply = state.decide(DecideRequest {
+        model,
+        state: "A ${frame.width}x${frame.height} application window. The next action is: ${describe_action(req)}.",
+        images: [png.clone()],
+        questions,
+    })?
+    trace.count(reply)
+    let seq = frame.damage_seq
+    let limits = state.thresholds
+
+    let gate = handoff_answer(reply)?
+    trace.handoff_trigger = gate.trigger
+    trace.modal_prob = noul_answer(reply, "blocking_modal")?
+    trace.loading_prob = noul_answer(reply, "still_loading")?
+    if gate.closed(limits) {
+        let detail = "${trigger_name(gate.trigger)} needs a human before: ${describe_action(req)}"
+        return .Stop { outcome: block(req, seq, gate, detail)? }
+    }
+    let modal = trace.modal_prob >= limits.modal_min
+    if modal || trace.loading_prob >= limits.loading_min {
+        let evidence = if modal { "a modal covers the window, nothing was done" } else { "the window is loading, nothing was done" }
+        return .Stop { outcome: .Unexpected { seq, modal_detected: modal, postcond_prob: 0.0, evidence } }
+    }
+    if !aims {
+        return .Go { target: .None }
+    }
+
+    let .Box { rect, found, confidence } = find_answer(reply, "target_box")? else { fail wrong_answer("target_box") }
+    trace.grounded_box = rect
+    trace.box_found = found
+    trace.box_confidence = confidence
+    if rect is .None || found < limits.box_found_min {
+        return .Stop { outcome: .NoEffect { seq, reason: "referent not found" } }
+    }
+    match req.risk {
+        .Commit => if confidence < limits.box_conf_commit {
+            let detail = "not sure enough of the target to commit: ${describe_action(req)}"
+            return .Stop { outcome: block(req, seq, Gate { trigger: .Permission, confidence }, detail)? }
+        }
+        .Safe => if confidence < limits.box_conf_safe {
+            return .Stop { outcome: .NoEffect { seq, reason: "low grounding confidence" } }
+        }
+    }
+    let .Some(b) = rect else { fail wrong_answer("target_box") }
+    let x = (b.left + b.right) * 0.5 * frame.width.to_f64() + frame.origin_x.to_f64()
+    let y = (b.top + b.bottom) * 0.5 * frame.height.to_f64() + frame.origin_y.to_f64()
+    trace.click_x = .Some(x)
+    trace.click_y = .Some(y)
+    .Go { target: .Some(Grounded { rect: b, x, y }) }
+}
+
+/// Stops for a human, and calls one when the request says so.
+priv fn block(req: ActRequest, seq: u64, gate: Gate, detail: str) -> Outcome
+    needs { ArgosTransport }
+    fails { SkybleedError }
+{
+    let handoff_requested = if req.request_handoff_on_block {
+        ArgosTransport.handoff_request(req.win_id, detail) catch { e => fail argos_failed(e) }
+    } else {
+        false
+    }
+    .Blocked { seq, trigger: gate.trigger, handoff_requested, confidence: gate.confidence, detail: detail.clone() }
+}
+
+/// Applies the action to the window as it was at `seq`.
+priv fn apply_action(req: ActRequest, target: Option<Grounded>, seq: u64) -> InputApplyOutcome
+    needs { ArgosTransport }
+    fails { SkybleedError }
+{
+    try {
+        match (req.action, target) {
+            (.Click { button, clicks }, .Some(t)) => ArgosTransport.pointer_click(req.win_id, t.x, t.y, button, clicks, seq)?
+            (.DoubleClick { button }, .Some(t)) => ArgosTransport.pointer_click(req.win_id, t.x, t.y, button, 2, seq)?
+            (.Move, .Some(t)) => ArgosTransport.pointer_move(req.win_id, t.x, t.y, seq)?
+            (.Scroll { dx, dy }, .Some(t)) => ArgosTransport.pointer_scroll(req.win_id, t.x, t.y, dx, dy, seq)?
+            (.Type { text, redact }, .Some(t)) => {
+                let focused = ArgosTransport.pointer_click(req.win_id, t.x, t.y, "left", 1, seq)?
+                if !(focused is .Applied) {
+                    return focused
+                }
+                let quiet_ms = std.num.min(req.quiet_ms, FOCUS_QUIET_MS)
+                let idle = ArgosTransport.wait_idle(req.win_id, quiet_ms, req.idle_timeout_ms, req.ignore_rects)?
+                ArgosTransport.type_text(req.win_id, text, redact, idle.seq)?
+            }
+            (.Type { text, redact }, .None) => ArgosTransport.type_text(req.win_id, text, redact, seq)?
+            (.Key { key, mods }, _) => ArgosTransport.send_key(req.win_id, key, mods, seq)?
+            (_, .None) => fail SkybleedError.InvalidInput { detail: "a pointer action without a target" }
+        }
+    } catch {
+        ArgosClientError.Io { detail } => fail .Argos { err: .Io { detail: detail.clone() } }
+        ArgosClientError.Protocol { detail } => fail .Argos { err: .Protocol { detail: detail.clone() } }
+        ArgosClientError.Rpc { code, message } => fail .Argos { err: .Rpc { code, message: message.clone() } }
+        _ => ?
+    }
+}
+
+/// Has the model compare the window before and after the action.
+priv fn verify_effect(
+    mut state: ExecutorState,
+    req: ActRequest,
+    move images: Vec<ImageBlob>,
+    seq: u64,
+    settled: bool,
+    mut trace: ActTrace,
+) -> Outcome
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    let postcond = Question.Noul {
+        instructions: req.expect.clone(),
+        true_criteria: .Some("The described postcondition clearly occurred and is visible."),
+        false_criteria: .Some("The described postcondition did NOT occur or nothing meaningfully changed."),
+    }
+    let questions: Vec<NamedQuestion> = [
+        NamedQuestion { name: "postcond", question: postcond },
+        modal_question(),
+        handoff_question(),
+    ]
+    let typed: Option<str> = match req.action {
+        .Type { text, redact: false } => .Some(text.clone())
+        _ => .None
+    }
+    if typed is .Some(_) {
+        questions.push(NamedQuestion {
+            name: "readback",
+            question: .Text { instructions: "Read the exact text currently displayed inside the focused input field." },
+        })
+    }
+    let reply = state.decide(DecideRequest {
+        model: if req.risk is .Commit { .Ultra } else { .Small },
+        state: "Image 1 is the window BEFORE the attempted action (${describe_action(req)}). Image 2 is the window AFTER.",
+        images,
+        questions,
+    })?
+    trace.count(reply)
+    let limits = state.thresholds
+
+    let prob = noul_answer(reply, "postcond")?
+    trace.postcond_prob = .Some(prob)
+    trace.modal_prob = noul_answer(reply, "blocking_modal")?
+    let gate = handoff_answer(reply)?
+    trace.handoff_trigger = gate.trigger
+    if gate.closed(limits) {
+        let detail = "${trigger_name(gate.trigger)} needs a human after: ${describe_action(req)}"
+        return block(req, seq, gate, detail)?
+    }
+
+    let evidence = "postcondition ${std.json.encode(req.expect)}: $prob"
+    if typed is .Some(text) {
+        evidence.push(match text_answer(reply, "readback")? {
+            .Some(read) if read.trim() == text.trim() => ", the field reads back as typed"
+            .Some(read) => ", the field reads ${std.json.encode(read)}"
+            .None => ", the field could not be read back"
+        })
+    }
+    if !settled {
+        evidence.push(", the window was still changing")
+    }
+    let needed = if req.risk is .Commit { limits.postcond_commit } else { limits.postcond_safe }
+    if prob >= needed {
+        return .Advanced { seq, confidence: prob, evidence }
+    }
+    .Unexpected { seq, modal_detected: trace.modal_prob >= limits.modal_min, postcond_prob: prob, evidence }
+}
+
+/// Verifies on a fresh settled frame that a task is done. `d1.3-ultra` must agree with the claim, and there must be
+/// evidence besides: a text read from the window, or a check the caller made elsewhere.
+pub fn verify_done(mut state: ExecutorState, req: DoneRequest) -> DoneResult
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError }
+{
+    if req.claim.trim().is_empty() {
+        fail .InvalidInput { detail: "'claim' is empty" }
+    }
+    state.check_calls()?
+    let idle = ArgosTransport.wait_idle(req.win_id, req.quiet_ms, req.idle_timeout_ms, req.ignore_rects) catch {
+        e => fail argos_failed(e)
+    }
+    if !idle.idle {
+        return DoneResult {
+            verified: false, seq: idle.seq, ultra_prob: 0.0, extracted_evidence: .None, reason: "the window did not settle",
+        }
+    }
+    let frame = capture(req.win_id)?
+    let questions: Vec<NamedQuestion> = [ask_noul("claim_met", req.claim)]
+    if req.evidence_question is .Some(asked) {
+        questions.push(NamedQuestion { name: "evidence", question: .Text { instructions: asked.clone() } })
+    }
+    let reply = state.decide(DecideRequest {
+        model: .Ultra,
+        state: "A ${frame.width}x${frame.height} application window after a task that is claimed to be done.",
+        images: [png_of(frame)?],
+        questions,
+    })?
+    let ultra_prob = noul_answer(reply, "claim_met")?
+    let evidence: Option<str> = if req.evidence_question is .Some(_) { text_answer(reply, "evidence")? } else { .None }
+    let agreed = ultra_prob >= state.thresholds.postcond_commit
+    let proven = req.non_visual_verified || evidence is .Some(_)
+    DoneResult {
+        verified: agreed && proven,
+        seq: frame.damage_seq,
+        ultra_prob,
+        extracted_evidence: evidence,
+        reason: if !agreed {
+            "the claim is not visible in the window"
+        } else if !proven {
+            "no evidence besides the model's word"
+        } else {
+            "the claim is visible and there is evidence"
+        },
+    }
+}

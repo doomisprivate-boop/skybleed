@@ -1,14 +1,107 @@
-/// `skybleed`: Blood-native verified desktop execution layer over `argos`.
+/// The `skybleed` program: takes one verified step in a window of an argos session, verifies that a task is done, or
+/// serves both to MCP clients.
 namespace skybleed
+
+priv const EXIT_FAILURE: u8 = 1
+priv const EXIT_USAGE: u8 = 2
 
 pub fn version() -> str {
     "0.0.1"
 }
 
-pub fn main() -> i32 {
-    if version().len() > 0 { 0 } else { 1 }
+/// Exits 0 when the step advanced or the claim is verified, 1 when not or on a failure, 2 on bad usage.
+pub fn main() -> u8
+    needs {
+        std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Unix, std.sys.Net,
+        std.sys.Dns, std.sys.TlsRoots
+    }
+{
+    let args = std.os.args()
+    if args.len() > 0 && args[0] is "--help" | "-h" {
+        return print_out(cli_usage(), 0)
+    }
+    if args.len() > 0 && args[0] is "--version" | "-V" {
+        return print_out("skybleed ${version()}\n", 0)
+    }
+    let command = parse_cli_args(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("skybleed: ${error_text(e)}\n\n${cli_usage()}")
+            return EXIT_USAGE
+        }
+    }
+    let .Some(api_key) = liquid_api_key_from_env() else { return report_failure(.Decider { err: .MissingApiKey }) }
+    let (socket, endpoint) = match command {
+        .Act { socket, endpoint, .. } | .Mcp { socket, endpoint, .. } => (socket.clone(), endpoint.clone())
+        .Done { socket, .. } => (socket.clone(), LIQUID_ENDPOINT.clone())
+    }
+    provide {
+        std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()), bwl.ScmSys,
+        Decider.Liquid(api_key, endpoint)
+    } {
+        run_on(socket, command)
+    }
 }
 
-test "skybleed version is non-empty" {
-    assert(version().len() > 0)
+/// Runs `command` on the session whose `agent.sock` is `socket`.
+priv fn run_on(socket: str, command: CliCommand) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys, Decider }
+{
+    match move (try ArgosLink.open(socket)) {
+        .Ok(link) => provide { ArgosTransport.Live(move link) } { run_command(command) }
+        .Err(e) => report_failure(.Argos { err: e.clone() })
+    }
+}
+
+priv fn run_command(command: CliCommand) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ArgosTransport, Decider }
+{
+    try {
+        match command {
+            .Act { request, trace: trace_path, .. } => {
+                let state = ExecutorState.new(Thresholds {}, Budget {})
+                let (outcome, trace) = act(mut state, request)?
+                let status = if outcome is .Advanced { .. } { 0 } else { EXIT_FAILURE }
+                let printed = print_out("${std.json.encode(ActReport.of(trace))}\n", status)
+                if trace_path is .Some(path) {
+                    append_trace(path, trace)?
+                }
+                printed
+            }
+            .Done { request, .. } => {
+                let state = ExecutorState.new(Thresholds {}, Budget {})
+                let result = verify_done(mut state, request)?
+                print_out("${std.json.encode(result)}\n", if result.verified { 0 } else { EXIT_FAILURE })
+            }
+            .Mcp { trace: trace_path, .. } => {
+                run_mcp_stdio(trace_path)?
+                0
+            }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("skybleed: cannot write the trace to '$path': ${kind.message()}")
+            EXIT_FAILURE
+        }
+        mcp.Error { message, .. } | mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("skybleed: $message")
+            EXIT_FAILURE
+        }
+        e => report_failure(e)
+    }
+}
+
+priv fn report_failure(e: SkybleedError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("skybleed: ${error_text(e)}")
+    EXIT_FAILURE
+}
+
+/// Prints `text` and returns `status`, or a failure when nobody could read it.
+priv fn print_out(text: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(text)) {
+        .Ok(_) => status
+        .Err(e) => {
+            std.sys.Stdio.eprintln("skybleed: cannot write to standard output: ${e.kind.message()}")
+            EXIT_FAILURE
+        }
+    }
 }

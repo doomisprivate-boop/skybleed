@@ -1,0 +1,175 @@
+/// The `skybleed mcp` server: `act` and `verify_done` as tools over [[ArgosTransport]] and [[Decider]].
+namespace skybleed
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpActArgs {
+    win_id: u64
+    referent: str
+    action: str
+    expect: str
+    risk: str
+    text: Option<str> = .None
+    redact: bool = false
+    key: Option<str> = .None
+    mods: Vec<str> = []
+    dx: Option<f64> = .None
+    dy: Option<f64> = .None
+    ignore_rects: Vec<Rect> = []
+    step_id: str = ""
+    request_handoff_on_block: bool = true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpDoneArgs {
+    win_id: u64
+    claim: str
+    evidence_question: Option<str> = .None
+    non_visual_verified: bool = false
+    ignore_rects: Vec<Rect> = []
+}
+
+priv const ACT_SCHEMA: str = r#"{"type":"object","properties":{
+"win_id":{"type":"integer","minimum":1,"description":"Window ID in the argos session."},
+"referent":{"type":"string","description":"What to act on, as it looks: The blue 'Save' button at the top right. Empty for type and key into what has the focus."},
+"action":{"type":"string","enum":["click","double-click","move","scroll","type","key"]},
+"expect":{"type":"string","description":"What must be visible afterwards, as a yes or no question: Did the Settings dialog open?"},
+"risk":{"type":"string","enum":["safe","commit"],"description":"commit for what cannot be undone: pay, delete, submit, send, grant."},
+"text":{"type":"string","description":"Text of type. It is added at the caret."},
+"redact":{"type":"boolean","default":false,"description":"Keep the text of type away from the model, the journal and the trace."},
+"key":{"type":"string","description":"Key of key, such as Return."},
+"mods":{"type":"array","items":{"type":"string"},"description":"Modifiers held around key: Ctrl, Shift, Alt, Super."},
+"dx":{"type":"number"},"dy":{"type":"number","description":"Of scroll. Positive is down."},
+"ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false},"description":"Window-local rectangles whose changes count for nothing: clocks, carets, spinners."},
+"step_id":{"type":"string","description":"Your name for this step. The same step with the same effect twice is refused as a loop."},
+"request_handoff_on_block":{"type":"boolean","default":true,"description":"Call a human when the step is blocked."}
+},"required":["win_id","referent","action","expect","risk"],"additionalProperties":false}"#
+
+priv const DONE_SCHEMA: str = r#"{"type":"object","properties":{
+"win_id":{"type":"integer","minimum":1,"description":"Window ID in the argos session."},
+"claim":{"type":"string","description":"What is done, as a yes or no question about the window."},
+"evidence_question":{"type":"string","description":"A text to read from the window as evidence: The order confirmation number."},
+"non_visual_verified":{"type":"boolean","default":false,"description":"True only when you verified the claim by other means, such as an exit code."},
+"ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false}}
+},"required":["win_id","claim"],"additionalProperties":false}"#
+
+priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let act_tool = mcp.Tool.new(
+        "act",
+        "Do one step in a window and verify it. Outcomes: Advanced (expect is met), NoEffect (referent not found or nothing changed), Unexpected (something else happened, or a modal or loading page was in the way), Blocked (a human must act), Stale (the window changed first, nothing was done). Nothing is retried for you.",
+        mcp.Schema.parse(ACT_SCHEMA)?,
+    )
+    let done_tool = mcp.Tool.new(
+        "verify_done",
+        "Verify that a task is done. Needs visible evidence through evidence_question, or your own check through non_visual_verified. A verified claim ends the task and renews the budgets.",
+        mcp.Schema.parse(DONE_SCHEMA)?,
+    )
+    mcp.Catalog.new(tools: [
+        act_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
+        done_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
+    ])?
+}
+
+priv fn mcp_session() -> mcp.Session fails { mcp.Error } {
+    let settings = mcp.Session.Config {
+        instructions: .Some("skybleed does single verified steps in the windows of one argos session. Describe what you see, one act at a time, and finish with verify_done."),
+        ..mcp.Session.Config.new("skybleed", version())
+    }
+    mcp.Session.new(move settings, mcp_catalog()?)?
+}
+
+/// Answers `event` when it is a tool call.
+priv fn answer_mcp_event(mut state: ExecutorState, trace_path: Option<str>, mut session: mcp.Session, move event: mcp.Event)
+    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+{
+    if move event is .CallTool(call) {
+        let result = run_mcp_tool(mut state, trace_path, call.name, call.arguments_raw)
+        // A cancelled call is owed no reply.
+        let _ = session.reply_tool(call.id, move result)
+    }
+}
+
+/// Runs one tool. Every failure is a result the model can read, never a protocol error.
+priv fn run_mcp_tool(mut state: ExecutorState, trace_path: Option<str>, name: str, args: str) -> mcp.Tool.Result
+    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+{
+    // The client thinks between its calls, and that time is not ours.
+    state.started_ms = monotonic_ms()
+    try {
+        match name {
+            "act" => mcp_act(mut state, trace_path, decode_args(args)?)?
+            "verify_done" => mcp_done(mut state, decode_args(args)?)?
+            _ => mcp.Tool.Result.error("unknown tool '$name'")
+        }
+    } catch {
+        SkybleedError.BudgetExhausted { detail } => {
+            state.steps_used = 0
+            state.decider_calls_used = 0
+            mcp.Tool.Result.error("budget exhausted: $detail. Nothing more is done for this task; another call begins a new one.")
+        }
+        mcp.Error { message, .. } => mcp.Tool.Result.error(message.clone())
+        e => mcp.Tool.Result.error(error_text(e))
+    }
+}
+
+priv fn mcp_act(mut state: ExecutorState, trace_path: Option<str>, a: McpActArgs) -> mcp.Tool.Result
+    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+    fails { SkybleedError, mcp.Error }
+{
+    let action = build_action(ActionParts {
+        kind: a.action.clone(), text: a.text.clone(), redact: a.redact, key: a.key.clone(), mods: a.mods.clone(), dx: a.dx, dy: a.dy,
+    })?
+    let (_, trace) = act(mut state, ActRequest {
+        win_id: a.win_id,
+        step_id: a.step_id.clone(),
+        referent: a.referent.clone(),
+        action,
+        expect: a.expect.clone(),
+        risk: parse_risk(a.risk)?,
+        ignore_rects: a.ignore_rects.clone(),
+        request_handoff_on_block: a.request_handoff_on_block,
+    })?
+    let report = ActReport.of(trace)
+    if trace_path is .Some(path) {
+        append_trace(path, trace) catch {
+            // The step stands, so the client must learn of it all the same.
+            e => return mcp.Tool.Result.error("the step came to ${std.json.encode(report)}, but its trace was not written to '$path': ${e.kind.message()}")
+        }
+    }
+    mcp.Tool.Result.structured(report)?
+}
+
+priv fn mcp_done(mut state: ExecutorState, a: McpDoneArgs) -> mcp.Tool.Result
+    needs { ArgosTransport, Decider, std.sys.Clock }
+    fails { SkybleedError, mcp.Error }
+{
+    let result = verify_done(mut state, DoneRequest {
+        win_id: a.win_id,
+        claim: a.claim.clone(),
+        evidence_question: a.evidence_question.clone(),
+        non_visual_verified: a.non_visual_verified,
+        ignore_rects: a.ignore_rects.clone(),
+    })?
+    if result.verified {
+        state = ExecutorState.new(state.thresholds, state.budget)
+    }
+    mcp.Tool.Result.structured(result)?
+}
+
+priv fn decode_args<A: std.Json>(args: str) -> A fails { SkybleedError } {
+    std.json.decode<A>(args) catch { bad => fail invalid(bad.format()) }
+}
+
+/// Serves MCP on standard input and output until the client closes them.
+pub fn run_mcp_stdio(trace_path: Option<str>)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, ArgosTransport, Decider }
+    fails { mcp.Error, mcp.stdio.Error }
+{
+    let state = ExecutorState.new(Thresholds {}, Budget {})
+    let session = mcp_session()?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        answer_mcp_event(mut state, trace_path, mut session, move event)
+    }
+}

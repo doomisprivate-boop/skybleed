@@ -1,0 +1,237 @@
+/// The live [[Decider]]: Liquid AI's `d1.3` and `d1.3-ultra` over HTTPS.
+namespace skybleed
+
+/// Liquid's decision endpoint.
+pub const LIQUID_ENDPOINT: str = "https://api.liquid.ai/decisions/v1/systemone"
+
+/// Phase 0 measured at most 1.1 s for a decision, so a much longer one is lost.
+priv const LIQUID_TIMEOUT_MS: u64 = 20_000
+
+/// How much of a refusal's body goes into an error.
+priv const MAX_ERROR_DETAIL: u64 = 512
+
+// The API's own JSON.
+
+@derive(std.Json)
+priv struct WireRequest {
+    model: str
+    state: str
+    images: Vec<str>
+    questions: Map<str, WireQuestion>
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum WireQuestion {
+    Noul { instructions: str, @std.Json(omit_empty: true) criteria: Option<WireNoulCriteria> }
+    Choice { instructions: str, criteria: Map<str, str> }
+    Box { instructions: str }
+    Boxes { instructions: str, max: u32 }
+    Text { instructions: str }
+}
+
+/// What yes and no mean.
+@derive(std.Json)
+priv struct WireNoulCriteria {
+    @std.Json(rename: "true", omit_empty: true)
+    yes: Option<str>
+    @std.Json(rename: "false", omit_empty: true)
+    no: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireResponse {
+    model: str
+    answers: Map<str, WireAnswer>
+    usage: WireUsage
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum WireAnswer {
+    Noul { noul: f64 }
+    Choice { choice: str, confidence: f64, probabilities: Map<str, f64> }
+    Box { @std.Json(rename: "box") rect: Option<NormBox>, found: f64, confidence: f64 }
+    Boxes { boxes: Vec<WireDetectedBox>, count: u32, at_least: bool }
+    Text { text: Option<str>, found: f64 }
+}
+
+@derive(Copy, std.Json)
+priv struct WireDetectedBox {
+    @std.Json(rename: "box")
+    rect: NormBox
+    found: f64
+    confidence: f64
+}
+
+@derive(Copy, std.Json)
+priv struct WireUsage {
+    input_tokens: u64
+    cost: f64
+}
+
+/// The API key in `LIQUID_API_KEY`, unless that is unset or empty.
+pub fn liquid_api_key_from_env() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("LIQUID_API_KEY")
+}
+
+/// Asks `endpoint` with `api_key`. Every failure is reported, and no request is sent twice.
+pub layer Decider.Liquid(api_key: str, endpoint: str): Decider needs { http.Client, std.sys.Clock } {
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } {
+        if api_key.is_empty() {
+            fail .MissingApiKey
+        }
+        let body = encode_decide_request(req)?
+        let options = http.RequestOptions {
+            bearer: .Some(api_key.clone()),
+            timeout: .Some(http.ClientTimeout {
+                headers_ms: LIQUID_TIMEOUT_MS, total_ms: LIQUID_TIMEOUT_MS, idle_ms: LIQUID_TIMEOUT_MS,
+            }),
+        }
+        let asked_ns = std.sys.Clock.now()
+        let reply = http.Client.post(endpoint, .Json { data: move body }, options) catch {
+            // Status 0: there was no answer. The description names no header, so the key stays out of it.
+            e => fail .Http { status: e.status() ?? 0, detail: e.describe() }
+        }
+        let latency_ms = std.sys.Clock.now().saturating_sub(asked_ns) / 1_000_000
+        if !reply.is_ok() {
+            fail .Http { status: reply.status, detail: excerpt(std.text.from_utf8_lossy(reply.bytes())) }
+        }
+        decode_decide_response(req.questions, reply.bytes(), latency_ms)?
+    }
+}
+
+priv fn excerpt(text: str) -> str {
+    if text.len() <= MAX_ERROR_DETAIL {
+        return text.clone()
+    }
+    "${text[0..text.floor_char_boundary(MAX_ERROR_DETAIL)]}..."
+}
+
+/// Refuses what the API would refuse, and what would lose an answer.
+priv fn check_decide_request(req: DecideRequest) fails { DeciderError } {
+    if req.questions.is_empty() {
+        fail .InvalidRequest { detail: "no question" }
+    }
+    let names: Set<str> = Set.new()
+    for asked in req.questions {
+        if !names.insert(asked.name.clone()) {
+            fail .InvalidRequest { detail: "two questions are named '${asked.name}'" }
+        }
+        if asked.question is .Box { .. } | .Boxes { .. } && req.images.len() != 1 {
+            fail .InvalidRequest {
+                detail: "question '${asked.name}' asks for a box, which needs exactly one image, not ${req.images.len()}",
+            }
+        }
+    }
+}
+
+/// The request body for `req`.
+priv fn encode_decide_request(req: DecideRequest) -> str fails { DeciderError } {
+    check_decide_request(req)?
+    let questions: Map<str, WireQuestion> = Map.new()
+    for asked in req.questions {
+        questions.insert(asked.name.clone(), wire_question(asked.question))
+    }
+    std.json.encode(WireRequest {
+        model: req.model.slug(),
+        state: req.state.clone(),
+        images: ["data:${i.media_type};base64,${std.enc.base64_str(i.bytes, .Standard)}" for i in req.images],
+        questions,
+    })
+}
+
+priv fn wire_question(question: Question) -> WireQuestion {
+    match question {
+        .Noul { instructions, true_criteria, false_criteria } => {
+            let criteria: Option<WireNoulCriteria> = if true_criteria is .None && false_criteria is .None {
+                .None
+            } else {
+                .Some(WireNoulCriteria { yes: true_criteria.clone(), no: false_criteria.clone() })
+            }
+            .Noul { instructions: instructions.clone(), criteria }
+        }
+        .Choice { instructions, options } => {
+            let criteria: Map<str, str> = Map.new()
+            for option in options {
+                criteria.insert(option.name.clone(), option.description.clone())
+            }
+            .Choice { instructions: instructions.clone(), criteria }
+        }
+        .Box { instructions } => .Box { instructions: instructions.clone() }
+        .Boxes { instructions, max } => .Boxes { instructions: instructions.clone(), max }
+        .Text { instructions } => .Text { instructions: instructions.clone() }
+    }
+}
+
+/// Reads the answers to `questions`, in their order, out of the response `body`.
+priv fn decode_decide_response(questions: Vec<NamedQuestion>, body: [u8], latency_ms: u64) -> DecideResponse
+    fails { DeciderError }
+{
+    let wire = std.json.decode_bytes<WireResponse>(body) catch { bad => fail .Decode { detail: bad.format() } }
+    let answers: Vec<NamedAnswer> = []
+    for asked in questions {
+        let .Some(given) = wire.answers.get_view(asked.name) else {
+            fail .Decode { detail: "no answer to '${asked.name}'" }
+        }
+        answers.push(NamedAnswer { name: asked.name.clone(), answer: read_answer(asked, given)? })
+    }
+    DecideResponse {
+        model: wire.model.clone(),
+        answers,
+        input_tokens: wire.usage.input_tokens,
+        cost_usd: wire.usage.cost,
+        latency_ms,
+    }
+}
+
+/// `given` as the answer to `asked`. An answer of another kind, or a number that is none of a probability, fails.
+priv fn read_answer(asked: NamedQuestion, given: WireAnswer) -> Answer fails { DeciderError } {
+    let name = asked.name.clone()
+    match (asked.question, given) {
+        (.Noul { .. }, .Noul { noul }) => .Noul { prob: probability(name, noul)? }
+        (.Choice { options, .. }, .Choice { choice, confidence, probabilities }) => {
+            if options.find_index({ o => o.name == choice }) is .None {
+                fail .Decode { detail: "'$name' chose '$choice', which is no option" }
+            }
+            let probs: Vec<ChoiceProb> = []
+            for (option, prob) in probabilities.entries() {
+                probs.push(ChoiceProb { name: option.clone(), prob: probability(name, prob)? })
+            }
+            .Choice { choice: choice.clone(), confidence: probability(name, confidence)?, probs }
+        }
+        (.Box { .. }, .Box { rect, found, confidence }) => {
+            if rect is .Some(r) {
+                check_norm_box(name, r)?
+            }
+            .Box { rect, found: probability(name, found)?, confidence: probability(name, confidence)? }
+        }
+        (.Boxes { .. }, .Boxes { boxes, count, at_least }) => {
+            let detected: Vec<DetectedBox> = []
+            for b in boxes {
+                check_norm_box(name, b.rect)?
+                detected.push(DetectedBox {
+                    rect: b.rect, found: probability(name, b.found)?, confidence: probability(name, b.confidence)?,
+                })
+            }
+            .Boxes { boxes: detected, count, at_least }
+        }
+        (.Text { .. }, .Text { text, found }) => .Text { text: text.clone(), found: probability(name, found)? }
+        _ => fail .Decode { detail: "the answer to '$name' is of another type" }
+    }
+}
+
+priv fn probability(name: str, value: f64) -> f64 fails { DeciderError } {
+    if !(value >= 0.0 && value <= 1.0) {
+        fail .Decode { detail: "'$name' has the probability $value" }
+    }
+    value
+}
+
+/// Fails unless `b` lies in the image, so that no click made from it can miss the window.
+priv fn check_norm_box(name: str, b: NormBox) fails { DeciderError } {
+    let inside = b.left >= 0.0 && b.left <= b.right && b.right <= 1.0 && b.top >= 0.0 && b.top <= b.bottom && b.bottom <= 1.0
+    if !inside {
+        fail .Decode { detail: "'$name' has a box outside the image" }
+    }
+}

@@ -1,0 +1,459 @@
+/// Tests of the executor over a scripted window and a scripted decision model.
+namespace skybleed
+
+/// A window and a model that answer from a script, and what was asked of them.
+priv struct SceneState {
+    /// Served in order. The last one stays.
+    frames: Vec<RawFrame>
+    /// What became of each input, in order. After them all input is applied.
+    inputs: Vec<InputApplyOutcome> = []
+    damage: Vec<Rect> = [Rect { x: 0, y: 0, width: 32, height: 16 }]
+    idle: bool = true
+    /// The answers to each decision, in order.
+    replies: Vec<Vec<NamedAnswer>> = []
+    calls: Vec<str> = []
+    asked: Vec<DecideRequest> = []
+}
+
+priv service Scene {
+    /// The calls of the transport since the last time, in order.
+    fn take_calls() -> Vec<str>
+    fn asked() -> Vec<DecideRequest>
+}
+
+priv layer ScriptedScene(move start: SceneState): ArgosTransport, Decider, Scene {
+    let held: std.sync.Shared<std.sync.Mutex<SceneState>> = std.sync.Shared.new_mutex(start)
+
+    fn read_frame(win_id: u64, include_popups: bool) -> RawFrame {
+        held.with_mutex(|mut s: SceneState| -> RawFrame {
+            s.calls.push("frame $win_id $include_popups")
+            if s.frames.len() > 1 { next_of(mut s.frames) } else { s.frames[0].clone() }
+        })
+    }
+    fn wait_idle(win_id: u64, quiet_ms: u64, timeout_ms: u64, ignore_rects: Vec<Rect>) -> IdleStatus {
+        held.with_mutex(|mut s: SceneState| -> IdleStatus {
+            s.calls.push("idle $win_id $quiet_ms $timeout_ms ${ignore_rects.len()}")
+            let reason = if s.idle { "idle" } else { "timeout" }
+            IdleStatus { win_id, idle: s.idle, reason, seq: s.frames[0].damage_seq }
+        })
+    }
+    fn damage_rects(win_id: u64, since_seq: u64) -> DamageSince {
+        held.with_mutex(|mut s: SceneState| -> DamageSince {
+            s.calls.push("damage $win_id $since_seq")
+            DamageSince { win_id, seq: s.frames[0].damage_seq, overflowed: false, rects: s.damage.clone() }
+        })
+    }
+    fn pointer_click(win_id: u64, x: f64, y: f64, button: str, clicks: u32, expect_seq: u64) -> InputApplyOutcome {
+        held.with_mutex(|mut s: SceneState| -> InputApplyOutcome { s.input("click $win_id $x $y $button $clicks @$expect_seq") })
+    }
+    fn pointer_move(win_id: u64, x: f64, y: f64, expect_seq: u64) -> InputApplyOutcome {
+        held.with_mutex(|mut s: SceneState| -> InputApplyOutcome { s.input("move $win_id $x $y @$expect_seq") })
+    }
+    fn pointer_scroll(win_id: u64, x: f64, y: f64, dx: f64, dy: f64, expect_seq: u64) -> InputApplyOutcome {
+        held.with_mutex(|mut s: SceneState| -> InputApplyOutcome { s.input("scroll $win_id $x $y $dx $dy @$expect_seq") })
+    }
+    fn type_text(win_id: u64, text: str, redact: bool, expect_seq: u64) -> InputApplyOutcome {
+        held.with_mutex(|mut s: SceneState| -> InputApplyOutcome { s.input("type $win_id $text $redact @$expect_seq") })
+    }
+    fn send_key(win_id: u64, key: str, mods: Vec<str>, expect_seq: u64) -> InputApplyOutcome {
+        held.with_mutex(|mut s: SceneState| -> InputApplyOutcome { s.input("key $win_id $key ${std.text.join(mods, "+")} @$expect_seq") })
+    }
+    fn handoff_request(win_id: u64, reason: str) -> bool {
+        held.with_mutex(|mut s: SceneState| -> bool {
+            s.calls.push("handoff $win_id $reason")
+            true
+        })
+    }
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } {
+        held.with_mutex(|mut s: SceneState| -> DecideResponse {
+            s.asked.push(req.clone())
+            if s.replies.is_empty() {
+                fail DeciderError.Http { status: 500, detail: "no reply is scripted" }
+            }
+            DecideResponse { model: req.model.slug(), answers: next_of(mut s.replies), input_tokens: 1000, cost_usd: 0.5, latency_ms: 400 }
+        })
+    }
+    fn take_calls() -> Vec<str> { held.with_mutex(|mut s: SceneState| -> Vec<str> { std.mem.take(mut s.calls) }) }
+    fn asked() -> Vec<DecideRequest> { held.with_mutex(|mut s: SceneState| -> Vec<DecideRequest> { s.asked.clone() }) }
+}
+
+priv fn SceneState.input(mut s: SceneState, call: str) -> InputApplyOutcome {
+    s.calls.push(call.clone())
+    if s.inputs.is_empty() { .Applied } else { next_of(mut s.inputs) }
+}
+
+/// Takes the first of `script`, which must not be empty.
+priv fn next_of<T: std.Clone>(mut script: Vec<T>) -> T {
+    let first = script[0].clone()
+    script.reverse()
+    script.truncate(script.len() - 1)
+    script.reverse()
+    first
+}
+
+/// A frame of 32x16 pixels of one shade, whose corner lies 4 left and 2 above the root surface.
+priv fn plain_frame(seq: u64, shade: u8) -> RawFrame {
+    let rgba: Vec<u8> = []
+    rgba.resize_u8(32 * 16 * 4, shade)
+    RawFrame { win_id: 7, width: 32, height: 16, origin_x: -4, origin_y: -2, damage_seq: seq, rgba }
+}
+
+/// The window before and after an action that showed.
+priv fn changing() -> Vec<RawFrame> {
+    [plain_frame(10, 0), plain_frame(12, 200)]
+}
+
+priv fn noul(name: str, prob: f64) -> NamedAnswer {
+    NamedAnswer { name: name.clone(), answer: .Noul { prob } }
+}
+
+priv fn gate(choice: str, confidence: f64) -> NamedAnswer {
+    NamedAnswer { name: "handoff_gate", answer: .Choice { choice: choice.clone(), confidence, probs: [] } }
+}
+
+priv fn text_reply(name: str, text: Option<str>, found: f64) -> NamedAnswer {
+    NamedAnswer { name: name.clone(), answer: .Text { text: text.clone(), found } }
+}
+
+/// The right half of a frame, found with `confidence`. Its middle is (20, 6) window-local.
+priv fn target(found: f64, confidence: f64) -> NamedAnswer {
+    let rect = NormBox { left: 0.5, top: 0.0, right: 1.0, bottom: 1.0 }
+    NamedAnswer { name: "target_box", answer: .Box { rect: if found >= 0.5 { .Some(rect) } else { .None }, found, confidence } }
+}
+
+/// Nothing in the way, and the target found with `confidence`.
+priv fn clear_view(confidence: f64) -> Vec<NamedAnswer> {
+    [noul("blocking_modal", 0.01), noul("still_loading", 0.02), gate("none", 0.99), target(0.99, confidence)]
+}
+
+priv fn effect(prob: f64) -> Vec<NamedAnswer> {
+    [noul("postcond", prob), noul("blocking_modal", 0.03), gate("none", 0.99)]
+}
+
+priv fn click_request() -> ActRequest {
+    ActRequest { win_id: 7, step_id: "s1", referent: "The Save button.", action: .Click {}, expect: "Did it save?" }
+}
+
+priv fn fresh_state() -> ExecutorState needs { std.sys.Clock } {
+    ExecutorState.new(Thresholds {}, Budget {})
+}
+
+priv fn question_names(req: DecideRequest) -> str {
+    std.text.join([q.name.clone() for q in req.questions], " ")
+}
+
+test "act: a safe click is grounded, applied to the frame it was grounded on, and verified" {
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.9), effect(0.95)] }) } {
+        let state = fresh_state()
+        let (outcome, trace) = act(mut state, click_request())?
+        assert outcome is .Advanced { .. }
+        if outcome is .Advanced { seq, confidence, evidence } {
+            assert seq == 12 && confidence == 0.95 && evidence.contains("Did it save?")
+        }
+        assert Scene.take_calls() == ["frame 7 true", "click 7 20.0 6.0 left 1 @10", "idle 7 250 3000 0", "damage 7 10", "frame 7 true"]
+        let asked = Scene.asked()
+        assert asked.len() == 2
+        assert asked[0].model is .Small && asked[0].images.len() == 1
+        assert question_names(asked[0]) == "blocking_modal still_loading handoff_gate target_box"
+        assert asked[1].model is .Small && asked[1].images.len() == 2 && asked[1].images[0] == asked[0].images[0]
+        assert question_names(asked[1]) == "postcond blocking_modal handoff_gate"
+        assert image.decode(asked[0].images[0].bytes, image.Caps.default())?.pixels == plain_frame(10, 0).rgba
+        assert (trace.pre_seq, trace.post_seq, trace.decider_calls, trace.total_tokens) == (10, 12, 2, 2000)
+        assert trace.click_x == .Some(20.0) && trace.click_y == .Some(6.0) && trace.box_confidence == 0.9
+        assert trace.pre_tile_hash != trace.post_tile_hash && trace.outcome == outcome
+        assert (state.steps_used, state.decider_calls_used, state.loop_ring.len()) == (1, 2, 1)
+    }
+}
+
+test "act: input without any effect is NoEffect, and the model is not asked again" {
+    let clock = Rect { x: 0, y: 0, width: 8, height: 8 }
+    let ticked = plain_frame(12, 0)
+    // The pixel of the root's corner, which is at (4, 2) of the frame.
+    ticked.rgba[(2 * 32 + 4) * 4] = 255
+    // No new damage, damage without other pixels, and other pixels only where nothing counts.
+    let cases: Vec<(RawFrame, Vec<Rect>, Vec<Rect>)> = [
+        (plain_frame(10, 0), [clock], []),
+        (plain_frame(12, 0), [], []),
+        (ticked.clone(), [clock], [clock]),
+    ]
+    for (after, damage, ignore_rects) in cases {
+        let script = SceneState { frames: [plain_frame(10, 0), after.clone()], damage: damage.clone(), replies: [clear_view(0.9)] }
+        provide { std.sys.Clock.Test, ScriptedScene(script) } {
+            let state = fresh_state()
+            let (outcome, trace) = act(mut state, ActRequest { ignore_rects: ignore_rects.clone(), ..click_request() })?
+            assert outcome == .NoEffect { seq: after.damage_seq, reason: "zero damage after action" }
+            assert Scene.asked().len() == 1 && trace.decider_calls == 1 && trace.postcond_prob is .None
+            assert state.loop_ring.is_empty()
+        }
+    }
+    // The same tick counts where it is not ignored.
+    provide {
+        std.sys.Clock.Test
+        ScriptedScene(SceneState { frames: [plain_frame(10, 0), ticked], damage: [clock], replies: [clear_view(0.9), effect(0.1)] })
+    } {
+        let state = fresh_state()
+        assert act(mut state, click_request())?.0 is .Unexpected { modal_detected: false, .. }
+        assert Scene.asked().len() == 2
+    }
+}
+
+test "masked_tile_hash: pixels in ignored rectangles count for nothing, all others do" {
+    let before = plain_frame(1, 0)
+    let caret: Vec<Rect> = [Rect { x: 6, y: 3, width: 3, height: 9 }]
+    let plain = masked_tile_hash(before, [])
+    let masked = masked_tile_hash(before, caret)
+    assert plain.len() == 32 && plain == masked_tile_hash(before, [])
+    for y in 0..16 {
+        for x in 0..32 {
+            let after = before.clone()
+            after.rgba[(y * 32 + x) * 4 + 1] = 9
+            // The frame's corner is at (-4, -2).
+            let ignored = x >= 10 && x < 13 && y >= 5 && y < 14
+            assert (masked_tile_hash(after, caret) == masked) == ignored
+            assert masked_tile_hash(after, []) != plain
+        }
+    }
+    let odd = RawFrame { width: 3, height: 3, rgba: plain_frame(1, 5).rgba.slice(0, 36), ..plain_frame(1, 5) }
+    assert masked_tile_hash(odd, []) != masked_tile_hash(RawFrame { width: 1, height: 9, ..odd.clone() }, [])
+}
+
+test "quantise_box: edges count in cells of 16 pixels" {
+    let b = NormBox { left: 0.1, top: 0.5, right: 0.2, bottom: 1.0 }
+    assert quantise_box(b, 1280, 800) == QuantisedBox { left_q: 8, top_q: 25, right_q: 16, bottom_q: 50 }
+}
+
+test "act: a window that changed first is Stale, and one under human control Blocked" {
+    let stale = InputApplyOutcome.Stale { expected_seq: 10, actual_seq: 11 }
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), inputs: [stale, .HumanLocked], replies: [clear_view(0.9), clear_view(0.9)] }) } {
+        let state = fresh_state()
+        let (outcome, trace) = act(mut state, click_request())?
+        assert outcome == .Stale { expected_seq: 10, actual_seq: 11 } && trace.outcome == outcome
+        assert Scene.take_calls() == ["frame 7 true", "click 7 20.0 6.0 left 1 @10"]
+        let (locked, _) = act(mut state, click_request())?
+        assert locked == .Blocked {
+            seq: 12, trigger: .Permission, handoff_requested: false, confidence: 1.0, detail: "human control locked",
+        }
+        assert Scene.take_calls() == ["frame 7 true", "click 7 20.0 6.0 left 1 @12"]
+    }
+}
+
+test "act: a commit takes the stronger model, and calls a human instead of trying an unsure target again" {
+    let commit = ActRequest { risk: .Commit, ..click_request() }
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.84)] }) } {
+        let state = fresh_state()
+        let (outcome, trace) = act(mut state, commit)?
+        assert outcome is .Blocked { seq: 10, trigger: .Permission, handoff_requested: true, .. } && trace.box_confidence == 0.84
+        assert Scene.asked().len() == 1 && Scene.asked()[0].model is .Ultra
+        let calls = Scene.take_calls()
+        assert calls.len() == 2 && calls[1].starts_with("handoff 7 not sure enough of the target to commit")
+    }
+    // 0.80 would do for a safe step.
+    for (prob, advances) in [(0.86f64, true), (0.80, false)] {
+        provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.85), effect(prob)] }) } {
+            let state = fresh_state()
+            let (outcome, _) = act(mut state, commit)?
+            assert (outcome is .Advanced { .. }) == advances && (outcome is .Unexpected { .. }) != advances
+            let asked = Scene.asked()
+            assert asked.len() == 2 && asked[1].model is .Ultra
+        }
+    }
+}
+
+test "act: an unsure safe target gets one look by the stronger model" {
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.55), clear_view(0.8), effect(0.9)] }) } {
+        let state = fresh_state()
+        let (outcome, trace) = act(mut state, click_request())?
+        assert outcome is .Advanced { .. } && trace.decider_calls == 3 && trace.box_confidence == 0.8
+        assert [r.model.slug() for r in Scene.asked()] == ["d1.3", "d1.3-ultra", "d1.3"]
+    }
+    let low: Vec<Vec<Vec<NamedAnswer>>> = [[clear_view(0.55), clear_view(0.6)], [clear_view(0.3)]]
+    for replies in low {
+        provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: replies.clone() }) } {
+            let state = fresh_state()
+            assert act(mut state, click_request())?.0 == .NoEffect { seq: 10, reason: "low grounding confidence" }
+            assert Scene.asked().len() == replies.len() && Scene.take_calls() == ["frame 7 true"]
+        }
+    }
+}
+
+test "act: nothing is done when the referent is absent, or a modal or a loading page is in the way" {
+    let absent: Vec<NamedAnswer> = [noul("blocking_modal", 0.0), noul("still_loading", 0.0), gate("none", 0.9), target(0.1, 0.0)]
+    let modal: Vec<NamedAnswer> = [noul("blocking_modal", 0.8), noul("still_loading", 0.0), gate("none", 0.9), target(0.9, 0.9)]
+    let loading: Vec<NamedAnswer> = [noul("blocking_modal", 0.0), noul("still_loading", 0.8), gate("none", 0.9), target(0.9, 0.9)]
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: [plain_frame(10, 0)], replies: [absent, modal, loading] }) } {
+        let state = fresh_state()
+        assert act(mut state, click_request())?.0 == .NoEffect { seq: 10, reason: "referent not found" }
+        assert act(mut state, click_request())?.0 is .Unexpected { modal_detected: true, .. }
+        assert act(mut state, click_request())?.0 is .Unexpected { modal_detected: false, .. }
+        assert Scene.take_calls() == ["frame 7 true", "frame 7 true", "frame 7 true"]
+    }
+}
+
+test "act: a handoff trigger blocks the step, before the action and after it" {
+    let twofa: Vec<NamedAnswer> = [noul("blocking_modal", 0.9), noul("still_loading", 0.0), gate("twofa", 0.92), target(0.9, 0.9)]
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [twofa.clone(), twofa] }) } {
+        let state = fresh_state()
+        let (outcome, trace) = act(mut state, click_request())?
+        assert outcome is .Blocked { seq: 10, trigger: .TwoFa, handoff_requested: true, .. }
+        assert trace.handoff_trigger is .TwoFa
+        let calls = Scene.take_calls()
+        assert calls.len() == 2 && calls[1].starts_with("handoff 7 a two-factor prompt")
+        let (quiet, _) = act(mut state, ActRequest { request_handoff_on_block: false, ..click_request() })?
+        assert quiet is .Blocked { trigger: .TwoFa, handoff_requested: false, .. }
+        assert Scene.take_calls() == ["frame 7 true"]
+    }
+    let paying: Vec<NamedAnswer> = [noul("postcond", 0.99), noul("blocking_modal", 0.0), gate("payment", 0.7)]
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.9), paying] }) } {
+        let state = fresh_state()
+        assert act(mut state, click_request())?.0 is .Blocked { seq: 12, trigger: .Payment, handoff_requested: true, .. }
+    }
+    // Below the threshold it is only a guess.
+    let guess: Vec<NamedAnswer> = [noul("blocking_modal", 0.0), noul("still_loading", 0.0), gate("login", 0.69), target(0.9, 0.9)]
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [guess, effect(0.9)] }) } {
+        let state = fresh_state()
+        assert act(mut state, click_request())?.0 is .Advanced { .. }
+    }
+}
+
+test "act: the same step with the same effect on the same window is a loop" {
+    let frames: Vec<RawFrame> = [plain_frame(10, 0), plain_frame(12, 200), plain_frame(20, 0), plain_frame(22, 200)]
+    let replies: Vec<Vec<NamedAnswer>> = [clear_view(0.9), effect(0.2), clear_view(0.9)]
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames, replies }) } {
+        let state = fresh_state()
+        assert act(mut state, click_request())?.0 is .Unexpected { .. }
+        assert (try act(mut state, click_request())) is .Err(.LoopDetected { step_id: "s1" })
+        assert Scene.asked().len() == 3
+    }
+}
+
+test "check_and_record_loop: remembers the last 16 steps" {
+    provide { std.sys.Clock.Fixed } {
+        let state = fresh_state()
+        let qbox = QuantisedBox { left_q: 1, top_q: 2, right_q: 3, bottom_q: 4 }
+        for i in 0..17 {
+            assert !state.check_and_record_loop(LoopKey { pre_tile_hash: "a", step_id: "$i", qbox, post_tile_hash: "b" })
+        }
+        assert state.loop_ring.len() == 16
+        assert state.check_and_record_loop(LoopKey { pre_tile_hash: "a", step_id: "2", qbox, post_tile_hash: "b" })
+        assert !state.check_and_record_loop(LoopKey { pre_tile_hash: "a", step_id: "0", qbox, post_tile_hash: "b" })
+        assert !state.check_and_record_loop(LoopKey { pre_tile_hash: "a", step_id: "16", qbox: QuantisedBox { left_q: 0, ..qbox }, post_tile_hash: "b" })
+    }
+}
+
+test "act: no step begins without a budget, and no input is sent that could not be verified" {
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.9)] }) } {
+        let steps = ExecutorState.new(Thresholds {}, Budget { max_steps: 0 })
+        assert (try act(mut steps, click_request())) is .Err(.BudgetExhausted { .. })
+        let calls = ExecutorState.new(Thresholds {}, Budget { max_decider_calls: 0 })
+        assert (try act(mut calls, click_request())) is .Err(.BudgetExhausted { .. })
+        let time = ExecutorState.new(Thresholds {}, Budget { max_wall_ms: 1000 })
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+        assert (try act(mut time, click_request())) is .Err(.BudgetExhausted { .. })
+        assert Scene.take_calls().is_empty() && Scene.asked().is_empty()
+
+        let one = ExecutorState.new(Thresholds {}, Budget { max_decider_calls: 1 })
+        assert (try act(mut one, click_request())) is .Err(.BudgetExhausted { .. })
+        assert Scene.take_calls() == ["frame 7 true"] && Scene.asked().len() == 1
+    }
+}
+
+test "act: type focuses the referent, types on the frame that came of it, and reads the field back" {
+    let request = ActRequest { action: .Type { text: "Ada" }, ..click_request() }
+    let frames: Vec<RawFrame> = [plain_frame(10, 0), plain_frame(11, 200)]
+    for (read, said) in [("Ada ", "reads back as typed"), ("Bob", "the field reads \"Bob\"")] {
+        let after = effect(0.9)
+        after.push(text_reply("readback", .Some(read.clone()), 0.9))
+        provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: frames.clone(), replies: [clear_view(0.9), after] }) } {
+            let state = fresh_state()
+            let (outcome, _) = act(mut state, request)?
+            assert outcome is .Advanced { .. }
+            if outcome is .Advanced { evidence, .. } { assert evidence.contains(said) }
+            assert Scene.take_calls() == [
+                "frame 7 true", "click 7 20.0 6.0 left 1 @10", "idle 7 100 3000 0", "type 7 Ada false @11", "idle 7 250 3000 0",
+                "damage 7 10", "frame 7 true",
+            ]
+            assert question_names(Scene.asked()[1]) == "postcond blocking_modal handoff_gate readback"
+        }
+    }
+    // A focus click on a window that changed types nothing.
+    let stale = InputApplyOutcome.Stale { expected_seq: 10, actual_seq: 11 }
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: frames.clone(), inputs: [stale], replies: [clear_view(0.9)] }) } {
+        let state = fresh_state()
+        assert act(mut state, request)?.0 is .Stale { .. }
+        assert Scene.take_calls() == ["frame 7 true", "click 7 20.0 6.0 left 1 @10"]
+    }
+}
+
+test "act: a secret reaches the window and nothing else" {
+    let request = ActRequest { action: .Type { text: "hunter2", redact: true }, ..click_request() }
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.9), effect(0.9)] }) } {
+        let state = fresh_state()
+        let (_, trace) = act(mut state, request)?
+        assert Scene.take_calls().contains("type 7 hunter2 true @12")
+        assert !std.json.encode(trace).contains("hunter2")
+        for asked in Scene.asked() { assert !"$asked".contains("hunter2") }
+        assert question_names(Scene.asked()[1]) == "postcond blocking_modal handoff_gate"
+    }
+}
+
+test "act: keys go to the focus without a referent, and pointer actions need one" {
+    let unaimed: Vec<NamedAnswer> = [noul("blocking_modal", 0.0), noul("still_loading", 0.0), gate("none", 0.9)]
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [unaimed, effect(0.9)] }) } {
+        let state = fresh_state()
+        let pressed = ActRequest { referent: "", action: .Key { key: "s", mods: ["Ctrl"] }, ..click_request() }
+        assert act(mut state, pressed)?.0 is .Advanced { .. }
+        assert Scene.take_calls()[1] == "key 7 s Ctrl @10"
+        assert question_names(Scene.asked()[0]) == "blocking_modal still_loading handoff_gate"
+        assert (try act(mut state, ActRequest { referent: " ", ..click_request() })) is .Err(.InvalidInput { .. })
+        assert (try act(mut state, ActRequest { expect: "", ..click_request() })) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "act: every pointer action aims at the middle of the referent" {
+    let cases: Vec<(Action, str)> = [
+        (.DoubleClick {}, "click 7 20.0 6.0 left 2 @10"),
+        (.Move, "move 7 20.0 6.0 @10"),
+        (.Scroll { dx: 0.0, dy: 15.0 }, "scroll 7 20.0 6.0 0.0 15.0 @10"),
+    ]
+    for (action, call) in cases {
+        provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.9), effect(0.9)] }) } {
+            let state = fresh_state()
+            assert act(mut state, ActRequest { action: action.clone(), ..click_request() })?.0 is .Advanced { .. }
+            assert Scene.take_calls()[1] == call
+        }
+    }
+}
+
+/// Verifies a claim about a window, where the model gives `prob` and reads `evidence`.
+priv fn done_with(request: DoneRequest, prob: f64, evidence: Option<str>, found: f64) -> DoneResult fails { SkybleedError } {
+    let answers: Vec<NamedAnswer> = [noul("claim_met", prob), text_reply("evidence", evidence, found)]
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: [plain_frame(10, 0)], replies: [answers] }) } {
+        let state = fresh_state()
+        let result = verify_done(mut state, request)?
+        assert Scene.asked().len() == 1 && Scene.asked()[0].model is .Ultra
+        assert Scene.take_calls() == ["idle 7 250 3000 0", "frame 7 true"]
+        result
+    }
+}
+
+test "verify_done: needs the stronger model's word and evidence besides" {
+    let bare = DoneRequest { win_id: 7, claim: "Is the order placed?" }
+    let asking = DoneRequest { evidence_question: .Some("The order number."), ..bare.clone() }
+    let good = done_with(asking, 0.9, .Some("A-1001"), 0.9)?
+    assert good.verified && good.extracted_evidence == .Some("A-1001") && good.seq == 10 && good.ultra_prob == 0.9
+    assert !done_with(asking, 0.84, .Some("A-1001"), 0.9)?.verified
+    assert !done_with(asking, 0.99, .Some("A-1001"), 0.49)?.verified
+    assert !done_with(asking, 0.99, .Some(" "), 0.9)?.verified
+    assert !done_with(asking, 0.99, .None, 0.0)?.verified
+    assert !done_with(bare, 0.99, .None, 0.0)?.verified
+    assert done_with(DoneRequest { non_visual_verified: true, ..bare.clone() }, 0.9, .None, 0.0)?.verified
+    assert !done_with(DoneRequest { non_visual_verified: true, ..bare.clone() }, 0.8, .None, 0.0)?.verified
+}
+
+test "verify_done: a window that does not settle proves nothing" {
+    provide { std.sys.Clock.Test, ScriptedScene(SceneState { frames: [plain_frame(10, 0)], idle: false }) } {
+        let state = fresh_state()
+        let result = verify_done(mut state, DoneRequest { win_id: 7, claim: "Done?", non_visual_verified: true })?
+        assert !result.verified && Scene.asked().is_empty()
+    }
+}

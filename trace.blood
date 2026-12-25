@@ -1,0 +1,9 @@
+/// JSON Lines record of executed steps, which doubles as a fixture for offline calibration.
+namespace skybleed
+
+/// Appends `trace` as one line to the file at `path`, which is made when it is missing.
+pub fn append_trace(path: str, trace: ActTrace) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, "${std.json.encode(trace)}\n")?
+}

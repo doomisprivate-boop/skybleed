@@ -1,0 +1,129 @@
+/// Public contract for the `Decider` service boundary matching Liquid AI `d1.3` / `d1.3-ultra`.
+///
+/// Any future model cascade (e.g. Stage 1 `boxes` -> Stage 2 `choice`) or local decision model
+/// implements `Decider` behind this boundary with zero changes to the executor.
+namespace skybleed
+
+/// Decision model tier.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum ModelTier {
+    /// `d1.3` (fast, $0.02 / 1M input tokens).
+    Small
+    /// `d1.3-ultra` (stronger reasoning & goal-relative grounding, $0.042 / 1M input tokens).
+    Ultra
+}
+
+/// Canonical Liquid API slug for a model tier.
+pub fn ModelTier.slug(t: ModelTier) -> str {
+    match t {
+        .Small => "d1.3"
+        .Ultra => "d1.3-ultra"
+    }
+}
+
+/// Normalized bounding box in `[0.0, 1.0]` image coordinates.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct NormBox {
+    pub left: f64
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+}
+
+/// One candidate box returned by a `boxes` question.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct DetectedBox {
+    pub rect: NormBox
+    pub found: f64
+    pub confidence: f64
+}
+
+/// One named option in a `choice` question.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChoiceOption {
+    pub name: str
+    pub description: str
+}
+
+/// Typed question sent to `Decider.decide`.
+@derive(std.Eq, std.Show)
+pub enum Question {
+    Noul { instructions: str, true_criteria: Option<str> = .None, false_criteria: Option<str> = .None }
+    Choice { instructions: str, options: Vec<ChoiceOption> }
+    Box { instructions: str }
+    Boxes { instructions: str, max: u32 = 16 }
+    Text { instructions: str }
+}
+
+/// A question keyed by its caller-chosen name.
+@derive(std.Eq, std.Show)
+pub struct NamedQuestion {
+    pub name: str
+    pub question: Question
+}
+
+/// Probability entry returned for a `choice` option.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChoiceProb {
+    pub name: str
+    pub prob: f64
+}
+
+/// Typed calibrated answer returned by `Decider.decide`.
+@derive(std.Eq, std.Show)
+pub enum Answer {
+    Noul { prob: f64 }
+    Choice { choice: str, confidence: f64, probs: Vec<ChoiceProb> }
+    Box { rect: Option<NormBox>, found: f64, confidence: f64 }
+    Boxes { boxes: Vec<DetectedBox>, count: u32, at_least: bool }
+    Text { text: Option<str>, found: f64 }
+}
+
+/// A named answer in `DecideResponse`.
+@derive(std.Eq, std.Show)
+pub struct NamedAnswer {
+    pub name: str
+    pub answer: Answer
+}
+
+/// Encoded image passed in `DecideRequest.images` (PNG preferred per Phase 0).
+@derive(std.Eq, std.Show)
+pub struct ImageBlob {
+    /// MIME type such as `"image/png"` or `"image/jpeg"`.
+    pub media_type: str
+    pub bytes: Vec<u8>
+}
+
+/// One state-billed decision request.
+/// Note: Liquid API requires `images.len() == 1` when any question is `Box` or `Boxes`.
+@derive(std.Eq, std.Show)
+pub struct DecideRequest {
+    pub model: ModelTier
+    pub state: str
+    pub images: Vec<ImageBlob>
+    pub questions: Vec<NamedQuestion>
+}
+
+/// Response from `Decider.decide`.
+@derive(std.Eq, std.Show)
+pub struct DecideResponse {
+    pub model: str
+    pub answers: Vec<NamedAnswer>
+    pub input_tokens: u64
+    pub cost_usd: f64
+    pub latency_ms: u64
+}
+
+/// Errors returned by `Decider`.
+@derive(std.Eq, std.Show)
+pub enum DeciderError {
+    MissingApiKey
+    InvalidRequest { detail: str }
+    Http { status: u16, detail: str }
+    Decode { detail: str }
+}
+
+/// Narrow decision-model boundary.
+pub service Decider {
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError }
+}

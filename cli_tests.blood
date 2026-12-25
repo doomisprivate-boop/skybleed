@@ -1,0 +1,68 @@
+/// Tests of the command line.
+namespace skybleed
+
+priv fn act_line(action: [str]) -> CliCommand fails { SkybleedError } {
+    let args: Vec<str> = ["act", "--socket", "/s/agent.sock", "--win", "7", "--referent", "The field.", "--expect", "Did it?"]
+    for arg in action { args.push(arg.clone()) }
+    parse_cli_args(args)?
+}
+
+priv fn parsed_action(action: [str]) -> Action fails { SkybleedError } {
+    let .Act { request, .. } = act_line(action)? else { fail invalid("not act") }
+    request.action.clone()
+}
+
+test "cli: act takes a whole request, with safe as its risk" {
+    let request = ActRequest { win_id: 7, referent: "The field.", action: .Click {}, expect: "Did it?" }
+    assert act_line(["--action", "click"])? == .Act {
+        socket: "/s/agent.sock", trace: .None, endpoint: LIQUID_ENDPOINT, request: request.clone(),
+    }
+    assert act_line(["--action=click", "--risk=commit", "--trace", "/t", "--endpoint", "https://e"])? == .Act {
+        socket: "/s/agent.sock", trace: .Some("/t"), endpoint: "https://e", request: ActRequest { risk: .Commit, ..request.clone() },
+    }
+}
+
+test "cli: every action is spelled with its own options" {
+    assert parsed_action(["--action", "double-click"])? == .DoubleClick {}
+    assert parsed_action(["--action", "move"])? == .Move
+    assert parsed_action(["--action", "scroll", "--dy", "-15.5"])? == .Scroll { dx: 0.0, dy: -15.5 }
+    assert parsed_action(["--action", "type", "--text", "--a=b"])? == .Type { text: "--a=b" }
+    assert parsed_action(["--action", "type", "--redact", "--text", "x"])? == .Type { text: "x", redact: true }
+    assert parsed_action(["--action", "key", "--key", "t", "--mods", "Ctrl,Shift"])? == .Key { key: "t", mods: ["Ctrl", "Shift"] }
+}
+
+test "cli: done and mcp" {
+    assert parse_cli_args(["done", "--socket", "/s", "--win", "1", "--claim", "Done?", "--evidence-question", "The ID.", "--non-visual-ok"])? == .Done {
+        socket: "/s",
+        request: DoneRequest { win_id: 1, claim: "Done?", evidence_question: .Some("The ID."), non_visual_verified: true },
+    }
+    assert parse_cli_args(["mcp", "--socket", "/s"])? == .Mcp { socket: "/s", trace: .None, endpoint: LIQUID_ENDPOINT }
+}
+
+test "cli: what is wrong is refused, not guessed" {
+    let wrong: Vec<Vec<str>> = [
+        [],
+        ["--action"],
+        ["--action", "drag"],
+        ["--action", "click", "--text", "x"],
+        ["--action", "click", "--dy", "1"],
+        ["--action", "scroll"],
+        ["--action", "scroll", "--dy", "nan"],
+        ["--action", "scroll", "--dy", "much"],
+        ["--action", "type"],
+        ["--action", "key", "--key", "a", "--mods", "Ctrl,"],
+        ["--action", "click", "--action", "click"],
+        ["--action", "click", "--risk", "none"],
+        ["--action", "click", "--claim", "x"],
+        ["--action", "click", "--what", "x"],
+        ["--action", "click", "extra"],
+        ["--action", "type", "--text", "x", "--redact=no"],
+    ]
+    for action in wrong {
+        assert (try act_line(action)) is .Err(.InvalidInput { .. })
+    }
+    let lines: Vec<Vec<str>> = [[], ["fly"], ["mcp"], ["done", "--socket", "/s", "--win", "x", "--claim", "c"]]
+    for args in lines {
+        assert (try parse_cli_args(args)) is .Err(.InvalidInput { .. })
+    }
+}

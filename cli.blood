@@ -1,0 +1,246 @@
+/// Command line of skybleed, and what its commands share with the MCP server.
+namespace skybleed
+
+/// Returns the usage text.
+pub fn cli_usage() -> str {
+    """
+    usage: skybleed COMMAND --socket PATH ...
+
+      act --socket PATH --win ID --referent TEXT --action ACTION --expect TEXT [--risk safe|commit]
+          [--text STR] [--redact] [--key KEY] [--mods MOD,MOD] [--dx N] [--dy N] [--trace PATH] [--endpoint URL]
+      done --socket PATH --win ID --claim TEXT [--evidence-question TEXT] [--non-visual-ok]
+      mcp --socket PATH [--trace PATH] [--endpoint URL]
+
+    ACTION is click, double-click, move, scroll, type or key. The socket is the agent.sock of an argos session. type and
+    key go to what has the focus when --referent is left out. --redact keeps the text of type away from the model and
+    the journal. --non-visual-ok says that you verified the claim elsewhere. --trace appends one JSON line for each step.
+    The key of the Liquid API is read from LIQUID_API_KEY.
+
+    act and done exit with 0 when the step advanced or the claim is verified, with 1 when not, and with 2 on bad usage.
+    """
+}
+
+/// A parsed command line.
+@derive(std.Eq, std.Show)
+pub enum CliCommand {
+    Act { socket: str, trace: Option<str>, endpoint: str, request: ActRequest }
+    Done { socket: str, request: DoneRequest }
+    Mcp { socket: str, trace: Option<str>, endpoint: str }
+}
+
+/// Parses `args`, the arguments after the program name. An unknown, repeated, inapplicable or malformed one fails
+/// `InvalidInput`.
+pub fn parse_cli_args(args: [str]) -> CliCommand fails { SkybleedError } {
+    if args.is_empty() {
+        fail invalid("missing command")
+    }
+    let name = args[0].clone()
+    let options = scan_options(args[1..args.len()])?
+    let command = match name {
+        "act" => parse_act(mut options)?
+        "done" => CliCommand.Done {
+            socket: required(mut options, "--socket")?,
+            request: DoneRequest {
+                win_id: parse_id(required(mut options, "--win")?)?,
+                claim: required(mut options, "--claim")?,
+                evidence_question: options.remove("--evidence-question"),
+                non_visual_verified: options.remove("--non-visual-ok").is_some(),
+            },
+        }
+        "mcp" => .Mcp {
+            socket: required(mut options, "--socket")?,
+            trace: options.remove("--trace"),
+            endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
+        }
+        _ => fail invalid("unknown command '$name'")
+    }
+    for option in options.keys_view() {
+        fail invalid("option '$option' does not apply to '$name'")
+    }
+    command
+}
+
+priv fn parse_act(mut options: Map<str, str>) -> CliCommand fails { SkybleedError } {
+    let parts = ActionParts {
+        kind: required(mut options, "--action")?,
+        text: options.remove("--text"),
+        redact: options.remove("--redact").is_some(),
+        key: options.remove("--key"),
+        mods: match options.remove("--mods") {
+            .Some(list) => list.split(",")
+            .None => []
+        },
+        dx: parse_offset("--dx", options.remove("--dx"))?,
+        dy: parse_offset("--dy", options.remove("--dy"))?,
+    }
+    .Act {
+        socket: required(mut options, "--socket")?,
+        trace: options.remove("--trace"),
+        endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
+        request: ActRequest {
+            win_id: parse_id(required(mut options, "--win")?)?,
+            referent: options.remove("--referent") ?? "",
+            action: build_action(parts)?,
+            expect: required(mut options, "--expect")?,
+            risk: parse_risk(options.remove("--risk") ?? "safe")?,
+        },
+    }
+}
+
+/// The options in `args`, written `--name VALUE` or `--name=VALUE`. A flag has an empty value.
+priv fn scan_options(args: [str]) -> Map<str, str> fails { SkybleedError } {
+    let options: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if !arg.starts_with("--") {
+            fail invalid("unexpected argument '$arg'")
+        }
+        let (name, given): (str, Option<str>) = match (try arg.find("=")) {
+            .Ok(at) => (arg[0..at].clone(), .Some(arg[at + 1..arg.len()].clone()))
+            .Err(_) => (arg.clone(), .None)
+        }
+        let value = match name {
+            "--redact" | "--non-visual-ok" => {
+                if given is .Some(_) {
+                    fail invalid("option '$name' takes no value")
+                }
+                ""
+            }
+            "--socket" | "--win" | "--referent" | "--action" | "--expect" | "--risk" | "--text" | "--key" | "--mods" | "--dx"
+            | "--dy" | "--trace" | "--endpoint" | "--claim" | "--evidence-question" => match given {
+                .Some(value) => value.clone()
+                .None => {
+                    if i == args.len() {
+                        fail invalid("option '$name' needs a value")
+                    }
+                    i += 1
+                    args[i - 1].clone()
+                }
+            }
+            _ => fail invalid("unknown option '$name'")
+        }
+        if options.contains(name) {
+            fail invalid("option '$name' is given twice")
+        }
+        options.insert(name, value)
+    }
+    options
+}
+
+priv fn required(mut options: Map<str, str>, name: str) -> str fails { SkybleedError } {
+    let value = options.remove(name) ?? ""
+    if value.is_empty() {
+        fail invalid("missing $name")
+    }
+    value
+}
+
+priv fn parse_id(text: str) -> u64 fails { SkybleedError } {
+    std.num.parse_u64(text) catch { _ => fail invalid("--win must be a window ID, got '$text'") }
+}
+
+priv fn parse_offset(name: str, given: Option<str>) -> Option<f64> fails { SkybleedError } {
+    let .Some(text) = given else { return .None }
+    .Some(std.num.parse_f64(text) catch { _ => fail invalid("$name must be a number, got '$text'") })
+}
+
+priv fn invalid(detail: str) -> SkybleedError {
+    SkybleedError.InvalidInput { detail: detail.clone() }
+}
+
+/// `"safe"` or `"commit"` as a tier.
+priv fn parse_risk(name: str) -> RiskTier fails { SkybleedError } {
+    match name {
+        "safe" => .Safe
+        "commit" => .Commit
+        _ => fail invalid("risk must be safe or commit, got '$name'")
+    }
+}
+
+/// An action as the command line and MCP spell it.
+priv struct ActionParts {
+    kind: str
+    text: Option<str>
+    redact: bool
+    key: Option<str>
+    mods: Vec<str>
+    dx: Option<f64>
+    dy: Option<f64>
+}
+
+/// The action that `p` spells. A part that its kind has no use for fails, since the caller meant something by it.
+priv fn build_action(p: ActionParts) -> Action fails { SkybleedError } {
+    let kind = p.kind.clone()
+    if kind != "type" && (p.text is .Some(_) || p.redact) {
+        fail invalid("'$kind' takes no text")
+    }
+    if kind != "key" && (p.key is .Some(_) || !p.mods.is_empty()) {
+        fail invalid("'$kind' takes no key and no mods")
+    }
+    if kind != "scroll" && (p.dx is .Some(_) || p.dy is .Some(_)) {
+        fail invalid("'$kind' takes no dx and no dy")
+    }
+    match kind {
+        "click" => .Click {}
+        "double-click" => .DoubleClick {}
+        "move" => .Move
+        "scroll" => {
+            let (dx, dy) = (p.dx ?? 0.0, p.dy ?? 0.0)
+            if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+                fail invalid("'scroll' needs a finite dx or dy other than 0")
+            }
+            .Scroll { dx, dy }
+        }
+        "type" => match p.text {
+            .Some(text) if !text.is_empty() => .Type { text: text.clone(), redact: p.redact }
+            _ => fail invalid("'type' needs a text")
+        }
+        "key" => match p.key {
+            .Some(key) if !key.is_empty() && !p.mods.contains("") => .Key { key: key.clone(), mods: p.mods.clone() }
+            _ => fail invalid("'key' needs a key, and no empty name in mods")
+        }
+        _ => fail invalid("unknown action '$kind', expected click, double-click, move, scroll, type or key")
+    }
+}
+
+/// What a step came to, for the caller to decide on.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActReport {
+    pub outcome: Outcome
+    pub box_confidence: f64
+    pub postcond_prob: Option<f64>
+    pub decider_calls: u32
+    pub cost_usd: f64
+    pub elapsed_ms: u64
+}
+
+/// The report of the step that `trace` records.
+pub fn ActReport.of(trace: ActTrace) -> ActReport {
+    ActReport {
+        outcome: trace.outcome.clone(),
+        box_confidence: trace.box_confidence,
+        postcond_prob: trace.postcond_prob,
+        decider_calls: trace.decider_calls,
+        cost_usd: trace.total_cost_usd,
+        elapsed_ms: trace.elapsed_ms,
+    }
+}
+
+/// `e` in a sentence for people.
+pub fn error_text(e: SkybleedError) -> str {
+    match e {
+        .Argos { err: .Io { detail } } => "argos: $detail"
+        .Argos { err: .Protocol { detail } } => "argos broke the protocol: $detail"
+        .Argos { err: .Rpc { code, message } } => "argos refused: $message ($code)"
+        .Decider { err: .MissingApiKey } => "LIQUID_API_KEY is not set"
+        .Decider { err: .InvalidRequest { detail } } => "invalid decision request: $detail"
+        .Decider { err: .Http { status, detail } } => "the decision model answered with status $status: $detail"
+        .Decider { err: .Decode { detail } } => "the decision model answered in an unknown way: $detail"
+        .Encode { detail } => "cannot encode $detail"
+        .BudgetExhausted { detail } => "budget exhausted: $detail"
+        .LoopDetected { step_id } => "loop detected: step '$step_id' had the same effect on the same window before"
+        .InvalidInput { detail } => detail.clone()
+    }
+}

@@ -1,0 +1,20 @@
+/// Tests of the JSON Lines record.
+namespace skybleed
+
+test "append_trace: each step adds one line that reads back as it was" {
+    let script = SceneState { frames: changing(), replies: [clear_view(0.9), effect(0.95)] }
+    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(script) } {
+        let state = fresh_state()
+        let request = ActRequest { referent: "A \"quoted\"\nname", ..click_request() }
+        let (_, first) = act(mut state, request)?
+        let second = ActTrace { outcome: .Stale { expected_seq: 1, actual_seq: 2 }, grounded_box: .None, ..first.clone() }
+        append_trace("/run.jsonl", first)?
+        append_trace("/run.jsonl", second)?
+        let text = std.sys.Fs.read_text("/run.jsonl")?
+        assert text.ends_with("}\n")
+        let lines = text.trim().split("\n")
+        assert lines.len() == 2
+        assert std.json.decode<ActTrace>(lines[0])? == first && std.json.decode<ActTrace>(lines[1])? == second
+        assert (try append_trace("/no/such/dir/run.jsonl", first)) is .Err(_)
+    }
+}
