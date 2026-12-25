@@ -6,22 +6,40 @@ pub fn cli_usage() -> str {
     """
     usage: skybleed COMMAND [OPTIONS]
 
-      targets --socket PATH
-      look --socket PATH --target ID [--image] [--ask-json FILE] [--model local|small|ultra]
-          [--endpoint URL] [--local-endpoint URL]
-      run --socket PATH --target ID --steps-json FILE [--journal PATH] [--model local|small|ultra]
-          [--escalate small|ultra|none] [--return-frame on-stop|always|never] [--endpoint URL] [--local-endpoint URL]
-      handoff --socket PATH --target ID --reason TEXT
-      conformance --socket PATH --target ID
+      targets [SESSION]
+      look [SESSION] [--target ID] [--image] [--ask-json FILE] [MODELS]
+      run [SESSION] [--target ID] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+          [--return-frame on-stop|always|never] STEP... | --steps-json FILE
+      do [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+          [--return-frame on-stop|always|never] GOAL
+      handoff [SESSION] [--target ID] --reason TEXT
+      conformance [SESSION] [--target ID]
       journal --path FILE
-      mcp --socket PATH [--journal PATH] [--model local|small|ultra] [--escalate small|ultra|none]
-          [--endpoint URL] [--local-endpoint URL]
+      mcp [SESSION] [--journal PATH] [MODELS] [--escalate small|ultra|none]
 
-    The socket is the agent.sock of an argos session, and ID is one that targets lists, such as win:1. The key of the
-    Liquid API is read from LIQUID_API_KEY. The model local is asked at --local-endpoint, a server on this computer, and
-    needs no key.
+    SESSION is the desktop to act on. Without any of it, that is the niri session you are in.
+      --backend niri [--niri-socket PATH] [--wayland-display NAME|PATH], instead of NIRI_SOCKET and WAYLAND_DISPLAY
+      [--backend argos] --socket PATH, the agent.sock of an argos session
+    MODELS is [--model local|small|ultra] [--endpoint URL] [--local-endpoint URL], or --local, which is short for the
+    model local at http://127.0.0.1:8712/decisions/v1/systemone unless --local-endpoint tells another place.
 
-    run takes its steps from a JSON file, such as
+    ID is one that targets lists, such as output:DP-4, niri:12 or win:1. Without --target it is the first one with the
+    focus, which in niri is the output, or else the first one. The key of the Liquid API is read from LIQUID_API_KEY. The
+    model local is a server on this computer and needs no key.
+
+    run takes plain steps, such as "click One way" "type Warsaw into Where from?" "press Enter". A step is one of
+      click|double-click|right-click|middle-click|move WHAT
+      type TEXT [into WHAT]
+      press KEY, such as Enter or Ctrl+Shift+P
+      scroll down|up|left|right [N] [on WHAT]
+      drag WHAT to WHAT, where each may also be a point X,Y in pixels of the window
+    and may end in " | expect QUESTION", which is asked once the step is taken. WHAT tells how the thing looks. Quotes
+    around TEXT or WHAT keep words such as into and to from being taken for the step's own.
+
+    do goes for a goal by itself, one step at a time, such as do "Search for flights from Warsaw to Zurich".
+    It takes at most 12 steps, or as many as --max-steps tells.
+
+    run also takes its steps from a JSON file, such as
     [{"referent":"The Name field.","action":{"Type":{"text":"Ada"}}},
      {"referent":"The Save button.","action":{"Click":{}},"expect":"Did it save?"}]
     Steps up to the next one with expect, repeat or at go out together. --ask-json holds questions, such as
@@ -29,8 +47,21 @@ pub fn cli_usage() -> str {
     conformance moves the pointer to the middle of the target and presses nothing. --journal appends one JSON line for
     each event of a run, and journal reads such a file.
 
-    run exits with 0 when all steps are done and with 1 when not. Bad usage exits with 2.
+    run and do print their result as JSON, and their steps to standard error. They exit with 0 when all steps are done or
+    the goal is achieved, and with 1 when not. Bad usage exits with 2.
     """
+}
+
+/// Where the sidecar with the local model listens, which is what `--local` asks.
+priv const LOCAL_ENDPOINT: str = "http://127.0.0.1:8712/decisions/v1/systemone"
+
+/// The desktop session to act on.
+@derive(std.Eq, std.Show)
+pub enum BackendChoice {
+    /// The `agent.sock` of an argos session.
+    Argos { socket: str }
+    /// A niri session. What is not given comes from `NIRI_SOCKET` and `WAYLAND_DISPLAY`.
+    Niri { niri_socket: Option<str>, wayland_display: Option<str> }
 }
 
 /// Where the decision models are.
@@ -48,25 +79,45 @@ pub struct McpSetup {
     pub escalate: Option<ModelTier> = .Some(.Ultra)
 }
 
-/// A parsed command line.
+/// Where the steps of a run come from.
+@derive(std.Eq, std.Show)
+pub enum StepSource {
+    /// A JSON file with a list of [[ReflexStep]].
+    File { path: str }
+    /// The command line.
+    Given { steps: Vec<ReflexStep> }
+}
+
+/// A parsed command line. Without a target it is for the one that [[pick_target]] finds.
 @derive(std.Eq, std.Show)
 pub enum CliCommand {
-    Targets { socket: str }
-    Look { socket: str, access: ModelAccess, target: TargetId, image: bool, ask_json: Option<str>, model: ModelTier }
+    Targets { backend: BackendChoice }
+    Look { backend: BackendChoice, access: ModelAccess, target: Option<TargetId>, image: bool, ask_json: Option<str>, model: ModelTier }
     Run {
-        socket: str
+        backend: BackendChoice
         access: ModelAccess
-        target: TargetId
-        steps_json: str
+        target: Option<TargetId>
+        steps: StepSource
         journal: Option<str>
         model: ModelTier
         escalate: Option<ModelTier>
         return_frame: ReturnFrameMode
     }
-    Handoff { socket: str, target: TargetId, reason: str }
-    Conformance { socket: str, target: TargetId }
+    Do {
+        backend: BackendChoice
+        access: ModelAccess
+        target: Option<TargetId>
+        goal: str
+        budget: ReflexBudget
+        journal: Option<str>
+        model: ModelTier
+        escalate: Option<ModelTier>
+        return_frame: ReturnFrameMode
+    }
+    Handoff { backend: BackendChoice, target: Option<TargetId>, reason: str }
+    Conformance { backend: BackendChoice, target: Option<TargetId> }
     Journal { path: str }
-    Mcp { socket: str, access: ModelAccess, setup: McpSetup }
+    Mcp { backend: BackendChoice, access: ModelAccess, setup: McpSetup }
 }
 
 /// Parses `args`, the arguments after the program name. An unknown, repeated, inapplicable or malformed one fails
@@ -76,40 +127,56 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
         fail invalid("missing command")
     }
     let name = args[0].clone()
-    let options = scan_options(args[1..args.len()])?
+    let (options, words) = scan_args(args[1..args.len()])?
+    if !words.is_empty() && !(name is "run" | "do") {
+        fail invalid("unexpected argument '${words[0]}'")
+    }
+    // Taken only where they apply, so that they are refused elsewhere.
+    let (access, model) = if name is "look" | "run" | "do" | "mcp" { take_models(mut options)? } else { (ModelAccess {}, ModelTier.Small) }
     let command: CliCommand = match name {
-        "targets" => .Targets { socket: required(mut options, "--socket")? }
+        "targets" => .Targets { backend: take_backend(mut options)? }
         "look" => .Look {
-            socket: required(mut options, "--socket")?,
-            access: take_access(mut options),
-            target: take_target(mut options)?,
+            backend: take_backend(mut options)?,
+            access,
+            target: take_target(mut options),
             image: options.remove("--image").is_some(),
             ask_json: options.remove("--ask-json"),
-            model: parse_model(options.remove("--model") ?? "small")?,
+            model,
         }
         "run" => .Run {
-            socket: required(mut options, "--socket")?,
-            access: take_access(mut options),
-            target: take_target(mut options)?,
-            steps_json: required(mut options, "--steps-json")?,
+            backend: take_backend(mut options)?,
+            access,
+            target: take_target(mut options),
+            steps: step_source(options.remove("--steps-json"), words)?,
             journal: options.remove("--journal"),
-            model: parse_model(options.remove("--model") ?? "small")?,
+            model,
+            escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
+            return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
+        }
+        "do" => .Do {
+            backend: take_backend(mut options)?,
+            access,
+            target: take_target(mut options),
+            goal: one_goal(words)?,
+            budget: if options.remove("--max-steps") is .Some(n) { sprint_budget(n)? } else { ReflexBudget {} },
+            journal: options.remove("--journal"),
+            model,
             escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
             return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
         }
         "handoff" => .Handoff {
-            socket: required(mut options, "--socket")?,
-            target: take_target(mut options)?,
+            backend: take_backend(mut options)?,
+            target: take_target(mut options),
             reason: required(mut options, "--reason")?,
         }
-        "conformance" => .Conformance { socket: required(mut options, "--socket")?, target: take_target(mut options)? }
+        "conformance" => .Conformance { backend: take_backend(mut options)?, target: take_target(mut options) }
         "journal" => .Journal { path: required(mut options, "--path")? }
         "mcp" => .Mcp {
-            socket: required(mut options, "--socket")?,
-            access: take_access(mut options),
+            backend: take_backend(mut options)?,
+            access,
             setup: McpSetup {
                 journal: options.remove("--journal"),
-                model: parse_model(options.remove("--model") ?? "small")?,
+                model,
                 escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
             },
         }
@@ -121,29 +188,68 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
     command
 }
 
-/// The options in `args`, written `--name VALUE` or `--name=VALUE`. A flag has an empty value.
-priv fn scan_options(args: [str]) -> Map<str, str> fails { ReflexError } {
+priv fn step_source(file: Option<str>, words: Vec<str>) -> StepSource fails { ReflexError } {
+    match file {
+        .Some(path) if words.is_empty() => .File { path: path.clone() }
+        .Some(_) => fail invalid("steps come from --steps-json or from the command line, not both")
+        .None if words.is_empty() => fail invalid("missing steps, or --steps-json")
+        .None => .Given { steps: [parse_plain_step(w)? for w in words] }
+    }
+}
+
+priv fn one_goal(words: Vec<str>) -> str fails { ReflexError } {
+    if words.len() > 1 {
+        fail invalid("there is one goal, so put it in quotes")
+    }
+    if words.is_empty() || words[0].trim().is_empty() {
+        fail invalid("missing the goal")
+    }
+    words[0].clone()
+}
+
+/// The budget for `steps` steps, in which nothing else runs out much sooner: every step may need two decisions, and so
+/// does the look at the end.
+priv fn sprint_budget(steps: str) -> ReflexBudget fails { ReflexError } {
+    let refused = invalid("--max-steps is a number from 1 to 1000, not '$steps'")
+    let n = std.num.parse_u64(steps) catch { _ => fail refused }
+    if n == 0 || n > 1000 {
+        fail refused
+    }
+    let usual = ReflexBudget {}
+    ReflexBudget {
+        max_steps: n.to_u32(),
+        max_decider_calls: std.num.max(usual.max_decider_calls, 2 * n.to_u32() + 2),
+        max_wall_ms: std.num.max(usual.max_wall_ms, n * usual.max_wall_ms / usual.max_steps.to_u64()),
+        ..usual
+    }
+}
+
+/// The options in `args`, written `--name VALUE` or `--name=VALUE`, and the other arguments. A flag has an empty value.
+priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError } {
     let options: Map<str, str> = Map.new()
+    let words: Vec<str> = []
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i].clone()
         i += 1
         if !arg.starts_with("--") {
-            fail invalid("unexpected argument '$arg'")
+            words.push(arg)
+            continue
         }
         let (name, given): (str, Option<str>) = match (try arg.find("=")) {
             .Ok(at) => (arg[0..at].clone(), .Some(arg[at + 1..arg.len()].clone()))
             .Err(_) => (arg.clone(), .None)
         }
         let value = match name {
-            "--image" => {
+            "--image" | "--local" => {
                 if given is .Some(_) {
                     fail invalid("option '$name' takes no value")
                 }
                 ""
             }
             "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
-            | "--endpoint" | "--local-endpoint" | "--reason" | "--path" => match given {
+            | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--backend" | "--niri-socket"
+            | "--wayland-display" => match given {
                 .Some(value) => value.clone()
                 .None => {
                     if i == args.len() {
@@ -160,7 +266,7 @@ priv fn scan_options(args: [str]) -> Map<str, str> fails { ReflexError } {
         }
         options.insert(name, value)
     }
-    options
+    (options, words)
 }
 
 priv fn required(mut options: Map<str, str>, name: str) -> str fails { ReflexError } {
@@ -171,15 +277,41 @@ priv fn required(mut options: Map<str, str>, name: str) -> str fails { ReflexErr
     value
 }
 
-priv fn take_target(mut options: Map<str, str>) -> TargetId fails { ReflexError } {
-    TargetId { value: required(mut options, "--target")? }
+/// The option `name`, which may be left out but not be empty.
+priv fn optional(mut options: Map<str, str>, name: str) -> Option<str> fails { ReflexError } {
+    if options.contains(name) { .Some(required(mut options, name)?) } else { .None }
 }
 
-priv fn take_access(mut options: Map<str, str>) -> ModelAccess {
-    ModelAccess {
+priv fn take_target(mut options: Map<str, str>) -> Option<TargetId> {
+    if options.remove("--target") is .Some(value) { .Some(TargetId { value: value.clone() }) } else { .None }
+}
+
+/// The session that the options name: argos with a socket, or else niri. Options of the other backend are left, and so
+/// refused.
+priv fn take_backend(mut options: Map<str, str>) -> BackendChoice fails { ReflexError } {
+    let name = options.remove("--backend") ?? if options.contains("--socket") { "argos" } else { "niri" }
+    match name {
+        "argos" => .Argos { socket: required(mut options, "--socket")? }
+        "niri" => .Niri { niri_socket: optional(mut options, "--niri-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
+        _ => fail invalid("a backend is argos or niri, not '$name'")
+    }
+}
+
+/// Where the models are, and which one is asked first.
+priv fn take_models(mut options: Map<str, str>) -> (ModelAccess, ModelTier) fails { ReflexError } {
+    let access = ModelAccess {
         endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
         local_endpoint: options.remove("--local-endpoint"),
     }
+    let named = options.remove("--model")
+    if options.remove("--local") is .None {
+        return (access, parse_model(named ?? "small")?)
+    }
+    if named is .Some(_) {
+        fail invalid("--local names the model already, so leave out --model")
+    }
+    if access.local_endpoint is .None { access.local_endpoint = .Some(LOCAL_ENDPOINT.clone()) }
+    (access, .Local)
 }
 
 priv fn invalid(detail: str) -> ReflexError {
@@ -211,6 +343,233 @@ priv fn parse_return_frame(name: str) -> ReturnFrameMode fails { ReflexError } {
         "never" => .Never
         _ => fail invalid("a frame is returned on-stop, always or never, not '$name'")
     }
+}
+
+/// `given`, or else the first target with the focus, or else the first there is.
+priv fn pick_target(given: Option<TargetId>) -> TargetId needs { Desktop } fails { ReflexError } {
+    if given is .Some(target) {
+        return target.clone()
+    }
+    let targets = Desktop.targets() catch { e => fail .Desktop { err: e } }
+    if targets.is_empty() {
+        fail .Desktop { err: .NotFound { detail: "there is no window to act on" } }
+    }
+    targets[targets.find_index({ t => t.focused }) ?? 0].id.clone()
+}
+
+/// The steps that a run took and how it ended, one a line, for people.
+priv fn run_summary(result: DesktopRunResult) -> str {
+    let told = ""
+    for s in result.steps {
+        let sure = if s.postcond_prob is .Some(p) { ", yes ${two_places(p)}" } else { "" }
+        told.push("${s.index + 1}. ${s.summary}$sure, ${s.elapsed_ms} ms\n")
+    }
+    "$told${std.json.encode(result.status)}: ${result.reason} (${result.decider_calls} decisions, ${result.elapsed_ms} ms)"
+}
+
+// Steps in plain words.
+
+/// Reads one step as people write it, such as `click One way`, `type "Ada" into The Name field`, `press Ctrl+S`,
+/// `scroll down 30 on The list` or `drag 300,300 to The bin`, with ` | expect QUESTION` after it or not.
+///
+/// The first word tells the action, in any case. Text goes to what the last `into` names, and a drag ends at what the first
+/// `to` names. What is in quotes is taken as it is, without them. A point is one of the target as it is when the step comes.
+/// Anything else fails `InvalidInput`.
+pub fn parse_plain_step(raw: str) -> ReflexStep fails { ReflexError } {
+    let whole = raw.trim()
+    let (body, expect): (str, Option<str>) = match split_last(whole, " | expect ") {
+        .Some((left, asked)) => (left.clone(), .Some(step_part(asked, "question to expect", whole)?))
+        .None => (whole.clone(), .None)
+    }
+    let (verb, rest) = first_word(body)
+    let step = match ascii_lower(verb) {
+        "click" => aimed_step(.Click {}, rest, whole)?
+        "right-click" => aimed_step(.Click { button: "right" }, rest, whole)?
+        "middle-click" => aimed_step(.Click { button: "middle" }, rest, whole)?
+        "double-click" | "dblclick" => aimed_step(.DoubleClick {}, rest, whole)?
+        "move" => aimed_step(.Move, rest, whole)?
+        "type" => match split_last(" $rest", " into ") {
+            .Some((text, field)) => aimed_step(.Type { text: step_part(text, "text to type", whole)? }, field, whole)?
+            .None => ReflexStep { action: .Type { text: step_part(rest, "text to type", whole)? } }
+        }
+        "press" | "key" => ReflexStep { action: parse_chord(rest, whole)? }
+        "scroll" => parse_scroll(rest, whole)?
+        "drag" => parse_drag(rest, whole)?
+        _ => fail invalid(
+            "step '$whole': unknown action '$verb', expected click, double-click, right-click, middle-click, move, type, press, scroll or drag",
+        )
+    }
+    step.expect = expect
+    step
+}
+
+priv fn aimed_step(action: Action, referent: str, whole: str) -> ReflexStep fails { ReflexError } {
+    ReflexStep { action: action.clone(), referent: step_part(referent, "thing to act on", whole)? }
+}
+
+/// `text` without its quotes, which must leave something. `what` names it in the step `whole`.
+priv fn step_part(text: str, what: str, whole: str) -> str fails { ReflexError } {
+    let bare = text.trim()
+    if quoted_end(bare, 0) is .Some(end) && end == bare.len() {
+        bare = bare[1..end - 1].clone()
+    }
+    if bare.is_empty() {
+        fail invalid("step '$whole': the $what is missing")
+    }
+    bare
+}
+
+/// Names of keys that people write in other ways.
+priv const KEY_ALIASES: [(str, str); 20] = [
+    ("enter", "Return"), ("return", "Return"), ("esc", "Escape"), ("escape", "Escape"), ("del", "Delete"), ("delete", "Delete"),
+    ("ins", "Insert"), ("insert", "Insert"), ("space", "Space"), ("tab", "Tab"), ("backspace", "BackSpace"), ("home", "Home"),
+    ("end", "End"), ("pageup", "PageUp"), ("pagedown", "PageDown"), ("up", "Up"), ("down", "Down"), ("left", "Left"),
+    ("right", "Right"), ("menu", "Menu"),
+]
+
+/// Names of modifiers that people write in other ways.
+priv const MOD_ALIASES: [(str, str); 9] = [
+    ("ctrl", "Ctrl"), ("control", "Ctrl"), ("shift", "Shift"), ("alt", "Alt"), ("super", "Super"), ("meta", "Super"),
+    ("win", "Super"), ("cmd", "Super"), ("option", "Alt"),
+]
+
+/// The key and its modifiers in `chord`, such as `Ctrl+Shift+P`. A letter is the key it stands on, so its case tells nothing.
+priv fn parse_chord(chord: str, whole: str) -> Action fails { ReflexError } {
+    let parts = [p.trim() for p in step_part(chord, "key", whole)?.split("+")]
+    if parts.contains("") {
+        fail invalid("step '$whole': '${chord.trim()}' names no key")
+    }
+    let last = parts[parts.len() - 1].clone()
+    let mods = [alias_of(parts[i], MOD_ALIASES) ?? parts[i].clone() for i in 0..parts.len() - 1]
+    let key = alias_of(last, KEY_ALIASES) ?? alias_of(last, MOD_ALIASES) ?? if last.len() == 1 { ascii_lower(last) } else { last }
+    .Key { key, mods }
+}
+
+priv fn alias_of(name: str, aliases: [(str, str)]) -> Option<str> {
+    let lower = ascii_lower(name)
+    for (alias, known) in aliases {
+        if alias == lower {
+            return .Some(known.clone())
+        }
+    }
+    .None
+}
+
+/// How far a scroll goes that does not tell: three notches of a wheel.
+priv const USUAL_SCROLL: f64 = 45.0
+
+/// Reads `down 30 on The list`, of which only the direction must be there.
+priv fn parse_scroll(rest: str, whole: str) -> ReflexStep fails { ReflexError } {
+    let (direction, tail) = first_word(rest)
+    let far = USUAL_SCROLL
+    let (word, after) = first_word(tail)
+    if !word.is_empty() && ascii_lower(word) != "on" {
+        far = std.num.parse_f64(word) catch { _ => fail invalid("step '$whole': '$word' is not how far to scroll") }
+        if !far.is_finite() || far <= 0.0 {
+            fail invalid("step '$whole': '$word' is not how far to scroll")
+        }
+        tail = after
+    }
+    let (dx, dy): (f64, f64) = match ascii_lower(direction) {
+        "down" => (0.0, far)
+        "up" => (0.0, -far)
+        "right" => (far, 0.0)
+        "left" => (-far, 0.0)
+        _ => fail invalid("step '$whole': scroll goes down, up, left or right, not '$direction'")
+    }
+    if tail.is_empty() {
+        return ReflexStep { action: .Scroll { dx, dy } }
+    }
+    let (on, referent) = first_word(tail)
+    if ascii_lower(on) != "on" {
+        fail invalid("step '$whole': 'on' comes before what to scroll, not '$on'")
+    }
+    aimed_step(.Scroll { dx, dy }, referent, whole)?
+}
+
+/// Reads `A to B`, where each is a point or what it looks like.
+priv fn parse_drag(rest: str, whole: str) -> ReflexStep fails { ReflexError } {
+    let at = veiled(rest).find(" to ") catch { _ => fail invalid("step '$whole': a drag goes from one thing 'to' another") }
+    let (from, onto) = (rest[0..at].clone(), rest[at + 4..rest.len()].clone())
+    let action: Action = if plain_point(onto) is .Some((x, y)) {
+        .Drag { to_x: .Some(x), to_y: .Some(y) }
+    } else {
+        .Drag { to_referent: step_part(onto, "end of the drag", whole)? }
+    }
+    if plain_point(from) is .Some((x, y)) {
+        return ReflexStep { action, at: .Some(DirectPoint { token: FrameToken { opaque: "" }, x, y }) }
+    }
+    aimed_step(action, from, whole)?
+}
+
+/// The two numbers in `X,Y`.
+priv fn plain_point(text: str) -> Option<(f64, f64)> {
+    let parts = text.split(",")
+    if parts.len() != 2 {
+        return .None
+    }
+    let x = std.num.parse_f64(parts[0].trim()) catch { std.Malformed { .. } => return .None }
+    let y = std.num.parse_f64(parts[1].trim()) catch { std.Malformed { .. } => return .None }
+    .Some((x, y))
+}
+
+/// The first word of `text`, and what comes after it. Both are trimmed, and may be empty.
+priv fn first_word(text: str) -> (str, str) {
+    let bare = text.trim()
+    let end = bare.find(" ") catch { std.NotFound {} => return (bare, "") }
+    (bare[0..end].clone(), bare[end..bare.len()].trim())
+}
+
+/// What is before and after the last `mark` in `text` outside of quotes. `mark` is in lower case.
+priv fn split_last(text: str, mark: str) -> Option<(str, str)> {
+    let at = veiled(text).rfind(mark) catch { std.NotFound {} => return .None }
+    .Some((text[0..at].clone(), text[at + mark.len()..text.len()].clone()))
+}
+
+/// `text` in lower case with all that is in quotes blotted out, byte for byte, to look for the words of a step in.
+priv fn veiled(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let end = quoted_end(text, i) ?? i
+        if end == i {
+            bytes.push_byte(lower_byte(text.byte(i)))
+            i += 1
+        }
+        while i < end {
+            bytes.push_byte('"')
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// The end of the quotation that begins at `start`, if one does. It begins and ends with a word, unlike the apostrophe in
+/// `don't`.
+priv fn quoted_end(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() || (start > 0 && text.byte(start - 1) != ' ') {
+        return .None
+    }
+    let quote = text.byte(start)
+    if quote != '"' && quote != '\'' {
+        return .None
+    }
+    for i in start + 1..text.len() {
+        if text.byte(i) == quote && (i + 1 == text.len() || text.byte(i + 1) == ' ') {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() { bytes.push_byte(lower_byte(text.byte(i))) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
 }
 
 /// Reads the JSON file at `path`.

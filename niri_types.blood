@@ -1,0 +1,67 @@
+/// Internal wire-layer contract for `Desktop.Niri`: `$NIRI_SOCKET` JSON IPC + pure-Blood Wayland
+/// client over `bwl` (`zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`,
+/// `zwp_virtual_keyboard_manager_v1`, `wl_output`, `wl_shm`, `wl_seat`).
+///
+/// Zero `grim`, zero `wtype`, zero `uinput`, zero `libwayland`, zero safety theater.
+namespace skybleed
+
+/// Metadata for one compositor output reported by `$NIRI_SOCKET` `Outputs`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct NiriOutputInfo {
+    pub name: str
+    pub logical_x: i32
+    pub logical_y: i32
+    pub logical_width: u32
+    pub logical_height: u32
+    pub scale: f64
+    pub focused: bool = false
+}
+
+/// Metadata for one mapped window reported by `$NIRI_SOCKET` `Windows` + `Workspaces`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct NiriWindowInfo {
+    pub id: u64
+    pub app_id: str
+    pub title: str
+    pub workspace_id: Option<u64> = .None
+    pub output: Option<str> = .None
+    pub width: u32
+    pub height: u32
+    pub focused: bool = false
+}
+
+/// One captured output frame in logical pixel coordinates (`width * height * 4` straight RGBA8).
+///
+/// `send_events` maps `[0..width, 0..height]` directly onto the same output via
+/// `zwlr_virtual_pointer_manager_v1.create_virtual_pointer_with_output`, so frame pixels and
+/// virtual pointer coordinates match 1:1 regardless of HiDPI scale or multi-monitor offsets.
+@derive(std.Eq, std.Show)
+pub struct NiriCapture {
+    pub output: str
+    pub width: u32
+    pub height: u32
+    /// Tightly packed straight RGBA8 (`width * height * 4` bytes).
+    pub rgba: Vec<u8>
+    /// Optional damaged rectangles reported by `copy_with_damage` in logical frame coordinates.
+    pub damage: Vec<Rect> = []
+}
+
+/// Transport errors talking to `$NIRI_SOCKET` or the host Wayland display.
+@derive(std.Json, std.Eq, std.Show)
+pub enum NiriClientError {
+    MissingEnv { var: str }
+    Io { detail: str }
+    Protocol { detail: str }
+    MissingGlobal { interface: str }
+    NotFound { detail: str }
+}
+
+/// Direct `$NIRI_SOCKET` + Wayland client wire boundary backing `DesktopNiri`.
+pub service NiriTransport {
+    fn list_outputs() -> Vec<NiriOutputInfo> fails { NiriClientError }
+    fn list_windows() -> Vec<NiriWindowInfo> fails { NiriClientError }
+    fn focus_window(window_id: u64) fails { NiriClientError }
+    fn focus_output(output_name: str) fails { NiriClientError }
+    fn capture_output(output_name: str, with_damage: bool) -> NiriCapture fails { NiriClientError }
+    fn send_events(output_name: str, frame_width: u32, frame_height: u32, events: Vec<DesktopEvent>) fails { NiriClientError }
+}

@@ -57,6 +57,8 @@ pub enum InputApplyOutcome {
 @derive(std.Json, std.Eq, std.Show)
 pub enum BatchInput {
     Click { x: f64, y: f64, button: str = "left", clicks: u32 = 1, expect_seq: Option<u64> = .None }
+    Down { x: f64, y: f64, button: str = "left", expect_seq: Option<u64> = .None }
+    Up { x: f64, y: f64, button: str = "left", expect_seq: Option<u64> = .None }
     Move { x: f64, y: f64, expect_seq: Option<u64> = .None }
     Scroll { x: f64, y: f64, dx: f64, dy: f64, expect_seq: Option<u64> = .None }
     Type { text: str, redact: bool = false, expect_seq: Option<u64> = .None }

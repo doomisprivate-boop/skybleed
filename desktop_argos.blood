@@ -17,6 +17,9 @@ priv const GUARD_MARGIN: i64 = 16
 /// At most one pixel in so many may change for the change to be noise: 2%.
 priv const NOISE_DENOM: u64 = 50
 
+/// The most moves that one drag is made of.
+priv const MAX_DRAG_STEPS: u32 = 32
+
 /// A frame that was handed out, and how it was asked for.
 priv struct KeptFrame {
     raw: RawFrame
@@ -152,7 +155,7 @@ priv fn act_on_window(
     }
     match sent {
         .Applied { applied, seq: now, .. } => .Applied {
-            applied, proof: if guard is .None { .Unchecked } else { .Atomic }, now: frame_token(win_id, now),
+            applied: events_begun(events, applied), proof: if guard is .None { .Unchecked } else { .Atomic }, now: frame_token(win_id, now),
         }
         .Stale { applied, actual_seq, .. } => {
             // What was applied must be told even when the damage cannot be.
@@ -160,7 +163,7 @@ priv fn act_on_window(
                 .Ok(damage) => [place.to_frame(r) for r in damage.rects]
                 .Err(_) => []
             }
-            .Stale { applied, changed, now: frame_token(win_id, actual_seq) }
+            .Stale { applied: events_begun(events, applied), changed, now: frame_token(win_id, actual_seq) }
         }
         .HumanLocked => .Locked { applied: 0, reason: "human control locked" }
     }
@@ -241,15 +244,47 @@ priv fn FramePlace.batch(p: FramePlace, events: Vec<DesktopEvent>, seq: Option<u
     let batch: Vec<BatchInput> = []
     for event in events {
         let expect_seq: Option<u64> = if batch.is_empty() { seq } else { .None }
-        batch.push(match event {
-            .Click { x, y, button, clicks } => .Click { x: x + left, y: y + top, button: button.clone(), clicks, expect_seq }
-            .Move { x, y } => .Move { x: x + left, y: y + top, expect_seq }
-            .Scroll { x, y, dx, dy } => .Scroll { x: x + left, y: y + top, dx, dy, expect_seq }
-            .Type { text, redact } => .Type { text: text.clone(), redact, expect_seq }
-            .Key { key, mods } => .Key { key: key.clone(), mods: mods.clone(), expect_seq }
-        })
+        match event {
+            .Click { x, y, button, clicks } => {
+                batch.push(.Click { x: x + left, y: y + top, button: button.clone(), clicks, expect_seq })
+            }
+            .Drag { x1, y1, x2, y2, button, steps } => {
+                batch.push(.Move { x: x1 + left, y: y1 + top, expect_seq })
+                batch.push(.Down { x: x1 + left, y: y1 + top, button: button.clone() })
+                let moves = drag_moves(steps)
+                for i in 1..=moves {
+                    let part = i.to_f64() / moves.to_f64()
+                    batch.push(.Move { x: x1 + (x2 - x1) * part + left, y: y1 + (y2 - y1) * part + top })
+                }
+                batch.push(.Up { x: x2 + left, y: y2 + top, button: button.clone() })
+            }
+            .Move { x, y } => batch.push(.Move { x: x + left, y: y + top, expect_seq })
+            .Scroll { x, y, dx, dy } => batch.push(.Scroll { x: x + left, y: y + top, dx, dy, expect_seq })
+            .Type { text, redact } => batch.push(.Type { text: text.clone(), redact, expect_seq })
+            .Key { key, mods } => batch.push(.Key { key: key.clone(), mods: mods.clone(), expect_seq })
+        }
     }
     batch
+}
+
+priv fn drag_moves(steps: u32) -> u32 {
+    std.num.clamp(steps, 1, MAX_DRAG_STEPS)
+}
+
+/// How many of `events` the first `applied` inputs of their batch began. A drag that was cut short counts, so that nobody
+/// takes it for one that never was.
+priv fn events_begun(events: Vec<DesktopEvent>, applied: u64) -> u64 {
+    let left = applied
+    let begun: u64 = 0
+    for event in events {
+        if left == 0 {
+            break
+        }
+        let inputs: u64 = if event is .Drag { steps, .. } { drag_moves(steps).to_u64() + 3 } else { 1 }
+        left = left.saturating_sub(inputs)
+        begun += 1
+    }
+    begun
 }
 
 // Telling noise from a change.

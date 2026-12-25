@@ -101,17 +101,21 @@ test "argos client: a batch goes out in one request, with its points counted fro
             .Move { x: 0.0, y: 0.0 },
             .Scroll { x: 1.0, y: 2.0, dx: 0.0, dy: -15.0 },
             .Key { key: "t", mods: ["Ctrl"] },
+            .Down { x: 1.0, y: 2.0, expect_seq: .Some(42) },
+            .Up { x: 3.0, y: 4.0, button: "right" },
         ]
         assert (try send_batch(mut d.client, 3, events, true)) is .Err(.Protocol { .. })
         d.client.origins.insert(3, (-5, -7))
-        std.sys.Net.send(d.far, reply_line(2, r#""result":{"win_id":3,"applied":5,"total":5,"stopped_stale":false,"seq":41,"expected_seq":null}"#))?
-        assert send_batch(mut d.client, 3, events, true)? == .Applied { applied: 5, total: 5, seq: 41 }
+        std.sys.Net.send(d.far, reply_line(2, r#""result":{"win_id":3,"applied":7,"total":7,"stopped_stale":false,"seq":41,"expected_seq":null}"#))?
+        assert send_batch(mut d.client, 3, events, true)? == .Applied { applied: 7, total: 7, seq: 41 }
         let sent = [
             r#"{"kind":"pointer","expect_seq":41,"pointer_kind":"click","x":15.0,"y":27.5,"button":"left","clicks":1}"#,
             r#"{"kind":"type","text":"hi","redact":true}"#,
             r#"{"kind":"pointer","pointer_kind":"move","x":5.0,"y":7.0}"#,
             r#"{"kind":"pointer","pointer_kind":"scroll","x":6.0,"y":9.0,"dx":0.0,"dy":-15.0}"#,
             r#"{"kind":"key","key":"t","mods":["Ctrl"],"action":"tap"}"#,
+            r#"{"kind":"pointer","expect_seq":42,"pointer_kind":"down","x":6.0,"y":9.0,"button":"left"}"#,
+            r#"{"kind":"pointer","pointer_kind":"up","x":8.0,"y":11.0,"button":"right"}"#,
         ]
         let list = std.text.join([s.clone() for s in sent], ",")
         assert d.asked()?.contains("\"method\":\"input_batch\",\"params\":{\"win_id\":3,\"events\":[$list],\"stop_on_stale\":true}")

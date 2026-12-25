@@ -23,6 +23,30 @@ priv const MAX_BURST: u64 = 32
 /// Half the side of the square around a direct point that must not have changed.
 priv const POINT_REACH: f64 = 8.0
 
+/// How sure the model must be that the goal of a sprint is achieved: for itself, when its next action is done as well, and
+/// for a stronger model to have a look.
+priv const GOAL_DONE: f64 = 0.85
+priv const GOAL_AGREED: f64 = 0.70
+priv const GOAL_DOUBT: f64 = 0.40
+
+/// How many of its last steps a sprint tells the model.
+priv const TOLD_STEPS: u64 = 6
+
+/// How far one step of a sprint scrolls: three notches of a wheel.
+priv const SCROLL_STEP: f64 = 45.0
+
+/// What a sprint can do next, and what the model is told about it.
+priv const SPRINT_ACTIONS: [(str, str); 8] = [
+    ("click", "Click one UI element once, such as a button, a link, a tab, a checkbox or a menu item."),
+    ("double_click", "Double-click one UI element, to open or edit it."),
+    ("type_into", "Click one input field and type text from the goal into it."),
+    ("press_enter", "Press Enter, to submit or confirm what has the focus."),
+    ("scroll_down", "Scroll down, because what is needed next is further below."),
+    ("scroll_up", "Scroll up, because what is needed next is further above."),
+    ("done", "Nothing is left to do: the goal is achieved, and the result is visible."),
+    ("stuck", "No action visible here leads toward the goal."),
+]
+
 /// The reason a run ends before its last step.
 priv struct Halt {
     status: RunStopStatus
@@ -79,8 +103,29 @@ priv struct Burst {
     end: u64
     /// Where each step aims.
     aims: Vec<Option<Aim>>
-    /// The frame that `aims` are pixels of.
+    /// Where the drag ends, which is always alone in its burst.
+    to: Option<Aim> = .None
+    /// The frame that `aims` and `to` are pixels of.
     basis: FrameToken
+}
+
+/// Something to find on the frame, and the name of the question for it.
+@derive(std.Eq)
+priv struct Sought {
+    name: str
+    referent: str
+}
+
+/// What the model makes of the frame on the way to a goal.
+priv struct Judgement {
+    /// How sure it is that the goal is achieved.
+    goal_done: f64
+    /// The name of one of [[SPRINT_ACTIONS]].
+    action: str
+    /// What the action is for, labelled with its name.
+    target: JournalBox
+    /// Empty when there is nothing to type.
+    text: str
 }
 
 // The tools.
@@ -139,26 +184,61 @@ pub fn desktop_handoff(target: TargetId, reason: str) -> DesktopHandoffResult ne
 /// applied, and `events_applied` counts the events of the whole run, of which text or a key for a referent takes two: the
 /// click for the focus comes first.
 ///
+/// A point whose token is empty is one of the target as it is when its step comes.
+///
 /// A failure tells in its detail what was applied before it.
 pub fn desktop_run(req: DesktopRunRequest) -> DesktopRunResult
     needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
     check_steps(req.steps)?
+    run_to_halt(req, .None)?
+}
+
+/// Goes for `req.goal` one step at a time: each time, the model tells from the frame in one decision whether the goal is
+/// achieved, which action comes next, on what, and what to type. What it is unsure of, `req.escalate_model` is asked once
+/// more. After the last step that the budget allows, it only looks whether the goal is achieved.
+///
+/// In the result, `total_steps` counts the steps that were begun, since nobody planned any.
+pub fn desktop_do(req: DesktopDoRequest) -> DesktopRunResult
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { ReflexError }
+{
+    if req.goal.trim().is_empty() {
+        fail .InvalidInput { detail: "there is no goal" }
+    }
+    let terms = DesktopRunRequest {
+        target: req.target.clone(), steps: [], budget: req.budget, thresholds: req.thresholds, default_model: req.default_model,
+        escalate_model: req.escalate_model, quiet_ms: req.quiet_ms, idle_timeout_ms: req.idle_timeout_ms,
+        include_popups: req.include_popups, return_frame: req.return_frame, journal_path: req.journal_path.clone(),
+    }
+    run_to_halt(terms, .Some(req.clone()))?
+}
+
+/// Takes the steps of `req`, or those that lead to the goal of `sprint`, until something ends the run.
+priv fn run_to_halt(req: DesktopRunRequest, sprint: Option<DesktopDoRequest>) -> DesktopRunResult
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { ReflexError }
+{
     let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0)
     let run = Run { run_id: "run-$wall_ns", journal_path: req.journal_path.clone(), started_ms: monotonic_ms() }
     run.note(.RunStarted {
         run_id: run.run_id.clone(), target_id: req.target.value.clone(), caps: Desktop.caps(), timestamp_ms: wall_ms(),
     })?
     let halt = try {
-        run.take_steps(req)?
-        Halt { status: .Done, reason: "all ${req.steps.len()} steps are done" }
+        if sprint is .Some(s) {
+            run.pursue(req, s.goal, s.ignore_rects)?
+        } else {
+            run.take_steps(req)?
+            Halt { status: .Done, reason: "all ${req.steps.len()} steps are done" }
+        }
     } catch {
         Halt { status, reason } => Halt { status, reason: reason.clone() }
         ReflexError.Desktop { err: .NotFound { detail } } => Halt { status: .TargetLost, reason: detail.clone() }
         e => fail run.explain(e)
     }
-    run.finish(req, halt) catch { e => fail run.explain(e) }
+    let total = if sprint is .Some(_) { run.summaries.len() } else { req.steps.len() }
+    run.finish(req, total, halt) catch { e => fail run.explain(e) }
 }
 
 /// Refuses what no backend could do.
@@ -170,8 +250,10 @@ priv fn check_steps(steps: Vec<ReflexStep>) fails { ReflexError } {
         let step = steps[i]
         let aimed = step.at is .Some(_) || !step.referent.is_empty()
         let wrong = match step.action {
-            .Click { .. } | .DoubleClick { .. } | .Move if !aimed => "a pointer action needs a 'referent' or 'at'"
-            .Scroll { .. } if !aimed => "a pointer action needs a 'referent' or 'at'"
+            .Click { .. } | .DoubleClick { .. } | .Drag { .. } | .Move if !aimed => "a pointer action needs a 'referent' or 'at'"
+            .Drag { to_x: .Some(x), to_y: .Some(y), .. } if !is_point(x, y) => "'to_x' and 'to_y' are not a point of a frame"
+            .Drag { to_x: .Some(_), to_y: .Some(_), .. } => ""
+            .Drag { to_referent, .. } if to_referent.is_empty() => "a drag needs a 'to_referent', or 'to_x' and 'to_y'"
             .Scroll { dx, dy } if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) => {
                 "a scroll needs a finite dx or dy other than 0"
             }
@@ -179,7 +261,7 @@ priv fn check_steps(steps: Vec<ReflexStep>) fails { ReflexError } {
             .Key { key, mods } if key.is_empty() || mods.contains("") => "a key or one of its mods has no name"
             _ => ""
         }
-        if step.at is .Some(p) && !(p.x.is_finite() && p.y.is_finite() && p.x >= 0.0 && p.y >= 0.0) {
+        if step.at is .Some(p) && !is_point(p.x, p.y) {
             wrong = "'at' is not a point of a frame"
         }
         if step.expect is .Some(asked) && asked.trim().is_empty() {
@@ -192,6 +274,10 @@ priv fn check_steps(steps: Vec<ReflexStep>) fails { ReflexError } {
             fail .InvalidInput { detail: "step $i: $wrong" }
         }
     }
+}
+
+priv fn is_point(x: f64, y: f64) -> bool {
+    x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0
 }
 
 // The run.
@@ -233,14 +319,14 @@ priv fn Run.take_repeated(mut run: Run, req: DesktopRunRequest, repeat: RepeatSp
     fail Halt { status: .BudgetExhausted, reason: "${std.json.encode(repeat.until)} does not hold after ${repeat.max} rounds" }
 }
 
-/// The end of the burst that begins at `start`: a step that is verified ends it, and one that is repeated or aims at a
-/// point of an earlier frame goes alone.
+/// The end of the burst that begins at `start`: a step that is verified ends it, and one that is repeated, drags or aims at
+/// a point of an earlier frame goes alone.
 priv fn burst_end(steps: Vec<ReflexStep>, start: u64, limit: u64) -> u64 {
     let end = start
     let aimed: u64 = 0
     while end < limit && end - start < MAX_BURST {
         let step = steps[end]
-        let alone = step.repeat is .Some(_) || step.at is .Some(_)
+        let alone = step.repeat is .Some(_) || step.at is .Some(_) || step.action is .Drag { .. }
         if !step.referent.is_empty() { aimed += 1 }
         if end > start && (alone || aimed > MAX_AIMED) {
             return end
@@ -268,38 +354,12 @@ priv fn Run.take_burst(mut run: Run, req: DesktopRunRequest, end: u64, round: u3
     let step = req.steps[burst.end - 1].clone()
     let what = describe_steps(req.steps, burst.start, burst.end)
 
-    let settled = Desktop.settle(req.target, now, req.quiet_ms, req.idle_timeout_ms, ignore) catch { e => fail .Desktop { err: e } }
-    run.note(.SettledObserved {
-        run_id: run.run_id.clone(), step_index: run.at.to_u32(), quiet: settled.quiet, token: settled.token.clone(),
-        changed_rects: settled.changed_rects.clone(), damage_overflow: settled.damage_overflow,
-        ignored_updates: settled.ignored_updates, timestamp_ms: wall_ms(),
-    })?
-    run.changed_rects = settled.changed_rects.clone()
-
-    let before = std.mem.replace(mut run.frame, .None)
-    let before_png = std.mem.replace(mut run.png, .None)
-    let .Some(old) = before else { fail .Encode { detail: "no frame from before the input" } }
-    run.capture(req, ignore)?
-    run.clock_steps(burst)
-    let pre_tile_hash = masked_tile_hash(old, ignore)
-    let post_tile_hash = run.tile_hash(ignore)?
-    if pre_tile_hash == post_tile_hash && settled.changed_rects.is_empty() && !settled.damage_overflow {
-        fail Halt { status: .NoEffect, reason: "nothing changed after: $what" }
-    }
     let ids: Vec<str> = []
     for i in burst.start..burst.end {
         let id = req.steps[i].step_id.clone()
         ids.push(if id.is_empty() { "#$i" } else { id })
     }
-    let key = LoopKey {
-        pre_tile_hash,
-        step_id: std.text.join(ids, " "),
-        cells: aimed_cells(burst.aims),
-        post_tile_hash,
-    }
-    if seen_before(mut run.loop_ring, key) {
-        fail Halt { status: .LoopDetected, reason: "the same input had the same effect before: $what" }
-    }
+    let (old, before_png) = run.see_effect(req, now, ignore, std.text.join(ids, " "), burst.placed(), what)?
 
     if step.expect is .None && step.repeat is .None {
         run.at = burst.end
@@ -315,6 +375,45 @@ priv fn Run.take_burst(mut run: Run, req: DesktopRunRequest, end: u64, round: u3
         _ => .None
     }
     run.verify(req, burst, step, typed, first, what)?
+}
+
+/// Waits until the target stands still after input since `now`, and makes that the latest frame. Fails when the input
+/// `name` at `aims` had no effect, or the same as before. Returns the frame from before it, and that encoded if it was.
+priv fn Run.see_effect(
+    mut run: Run,
+    req: DesktopRunRequest,
+    now: FrameToken,
+    ignore: Vec<Rect>,
+    name: str,
+    aims: Vec<Aim>,
+    what: str,
+) -> (DesktopFrame, Option<ImageBlob>)
+    needs { Desktop, std.sys.Clock, std.sys.Fs }
+    fails { Halt, ReflexError }
+{
+    let settled = Desktop.settle(req.target, now, req.quiet_ms, req.idle_timeout_ms, ignore) catch { e => fail .Desktop { err: e } }
+    run.note(.SettledObserved {
+        run_id: run.run_id.clone(), step_index: run.at.to_u32(), quiet: settled.quiet, token: settled.token.clone(),
+        changed_rects: settled.changed_rects.clone(), damage_overflow: settled.damage_overflow,
+        ignored_updates: settled.ignored_updates, timestamp_ms: wall_ms(),
+    })?
+    run.changed_rects = settled.changed_rects.clone()
+
+    let before = std.mem.replace(mut run.frame, .None)
+    let before_png = std.mem.replace(mut run.png, .None)
+    let .Some(old) = move before else { fail .Encode { detail: "no frame from before the input" } }
+    run.capture(req, ignore)?
+    run.clock_steps(run.at)
+    let pre_tile_hash = masked_tile_hash(old, ignore)
+    let post_tile_hash = run.tile_hash(ignore)?
+    if pre_tile_hash == post_tile_hash && settled.changed_rects.is_empty() && !settled.damage_overflow {
+        fail Halt { status: .NoEffect, reason: "nothing changed after: $what" }
+    }
+    let key = LoopKey { pre_tile_hash, step_id: name.clone(), cells: aimed_cells(aims), post_tile_hash }
+    if seen_before(mut run.loop_ring, key) {
+        fail Halt { status: .LoopDetected, reason: "the same input had the same effect before: $what" }
+    }
+    (move old, move before_png)
 }
 
 /// Finds what the steps from the one at hand to `end` aim at, and applies their input to the target as it was then. When
@@ -335,50 +434,63 @@ priv fn Run.send(mut run: Run, req: DesktopRunRequest, end: u64, round: u32, ign
             // Input that could not be verified is not sent.
             run.check_calls(req)?
         }
+        let middle = run.middle()?
         let events: Vec<DesktopEvent> = []
         for i in burst.start..burst.end {
-            push_events(mut events, req.steps[i].action, burst.aims[i - burst.start])?
+            push_events(mut events, req.steps[i].action, burst.aims[i - burst.start], burst.to, middle)?
         }
-        let rects = [a.area for a in placed(burst.aims)]
+        let rects = [a.area for a in burst.placed()]
         // Keys and text for whatever has the focus miss nothing when the target changes.
         let guard: InputGuard = if rects.is_empty() { .None } else { .Region { rects, ignore: ignore.clone() } }
-        let outcome = Desktop.act(req.target, burst.basis, events, guard) catch { e => fail .Desktop { err: e } }
-        run.current = false
-        let applied = match outcome {
-            .Applied { applied, .. } | .Stale { applied, .. } | .TargetLost { applied, .. } | .Locked { applied, .. } => applied
+        let outcome = run.apply(req, burst.basis, events, guard)?
+        let whole = run.credit(req, burst, applied_of(outcome))
+        if halted_by(outcome, events.len()) is .Some(halt) {
+            run.at = whole
+            fail Halt { status: halt.status, reason: halt.reason.clone() }
         }
-        run.committed = input_committed(applied, events.len())
-        run.events_applied += applied
-        let journaled = try run.note(.InputAttempted {
-            run_id: run.run_id.clone(), step_index: burst.start.to_u32(), basis: burst.basis.clone(), event_count: events.len(),
-            guard, outcome: outcome.clone(), timestamp_ms: wall_ms(),
-        })
-        let whole = run.credit(req, burst, applied)
-        journaled?
-        match outcome {
-            .Applied { now, .. } => return (move burst, now.clone())
-            .Stale { applied: 0, .. } => {
-                if req.steps[burst.start].at is .Some(_) && round == 0 {
-                    fail Halt { status: .StaleExhausted, reason: "the target changed around the point since its frame" }
-                }
-                if retries >= req.budget.max_stale_retries {
-                    fail Halt { status: .StaleExhausted, reason: "the target kept changing, after $retries retries" }
-                }
-                retries += 1
-            }
-            .Stale { .. } => {
-                run.at = whole
-                fail Halt { status: .StaleExhausted, reason: "the target changed after $applied of ${events.len()} events" }
-            }
-            .TargetLost { why, .. } => {
-                run.at = whole
-                fail Halt { status: .TargetLost, reason: why.clone() }
-            }
-            .Locked { reason, .. } => {
-                run.at = whole
-                fail Halt { status: .Locked, reason: reason.clone() }
-            }
+        if outcome is .Applied { now, .. } {
+            return (move burst, now.clone())
         }
+        if point_token(req.steps[burst.start], round) is .Some(_) {
+            fail Halt { status: .StaleExhausted, reason: "the target changed around the point since its frame" }
+        }
+        run.check_retries(req, retries)?
+        retries += 1
+    }
+}
+
+/// Applies `events` to the target as it was at `basis`, and writes down what became of them.
+priv fn Run.apply(mut run: Run, req: DesktopRunRequest, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome
+    needs { Desktop, std.sys.Clock, std.sys.Fs }
+    fails { ReflexError }
+{
+    let outcome = Desktop.act(req.target, basis, events, guard) catch { e => fail .Desktop { err: e } }
+    run.current = false
+    let applied = applied_of(outcome)
+    run.committed = input_committed(applied, events.len())
+    run.events_applied += applied
+    run.note(.InputAttempted {
+        run_id: run.run_id.clone(), step_index: run.at.to_u32(), basis: basis.clone(), event_count: events.len(),
+        guard: guard.clone(), outcome: outcome.clone(), timestamp_ms: wall_ms(),
+    })?
+    outcome
+}
+
+priv fn applied_of(outcome: InputOutcome) -> u64 {
+    match outcome {
+        .Applied { applied, .. } | .Stale { applied, .. } | .TargetLost { applied, .. } | .Locked { applied, .. } => applied
+    }
+}
+
+/// Why `outcome` of `total` events ends the run, or `.None` when they were applied, or none was and another look may help.
+priv fn halted_by(outcome: InputOutcome, total: u64) -> Option<Halt> {
+    match outcome {
+        .Applied { .. } | .Stale { applied: 0, .. } => .None
+        .Stale { applied, .. } => {
+            .Some(Halt { status: .StaleExhausted, reason: "the target changed after $applied of $total events" })
+        }
+        .TargetLost { why, .. } => .Some(Halt { status: .TargetLost, reason: why.clone() })
+        .Locked { reason, .. } => .Some(Halt { status: .Locked, reason: reason.clone() })
     }
 }
 
@@ -391,32 +503,34 @@ priv fn Run.credit(mut run: Run, req: DesktopRunRequest, burst: Burst, applied: 
         let got = std.num.min(left, needed)
         left -= got
         if got > 0 {
-            run.credit_step(i, req.steps[i].step_id, got)
+            run.credit_step(i, req.steps[i].step_id, got, describe_step(req.steps[i]))
         }
         if got < needed {
-            run.clock_steps(burst)
+            run.clock_steps(burst.start)
             return i
         }
     }
-    run.clock_steps(burst)
+    run.clock_steps(burst.start)
     burst.end
 }
 
 /// Adds to the summary of step `index`, which is the last one when the step is repeated.
-priv fn Run.credit_step(mut run: Run, index: u64, step_id: str, events: u64) {
+priv fn Run.credit_step(mut run: Run, index: u64, step_id: str, events: u64, summary: str) {
     let n = run.summaries.len()
     if n > 0 && run.summaries[n - 1].index == index.to_u32() {
         run.summaries[n - 1].events_applied += events
         return
     }
-    run.summaries.push(StepOutcomeSummary { index: index.to_u32(), step_id: step_id.clone(), events_applied: events, elapsed_ms: 0 })
+    run.summaries.push(StepOutcomeSummary {
+        index: index.to_u32(), step_id: step_id.clone(), events_applied: events, elapsed_ms: 0, summary: summary.clone(),
+    })
 }
 
-/// Sets the time that the steps of `burst` took so far. They went out together, so each took all of it.
-priv fn Run.clock_steps(mut run: Run, burst: Burst) needs { std.sys.Clock } {
+/// Sets the time that the steps from `start` on took so far. They went out together, so each took all of it.
+priv fn Run.clock_steps(mut run: Run, start: u64) needs { std.sys.Clock } {
     let elapsed_ms = monotonic_ms().saturating_sub(run.at_ms)
     for s in mut run.summaries {
-        if s.index.to_u64() >= burst.start { s.elapsed_ms = elapsed_ms }
+        if s.index.to_u64() >= start { s.elapsed_ms = elapsed_ms }
     }
 }
 
@@ -458,7 +572,7 @@ priv fn Run.verify(
     let shown = if postcond is .Some(_) { postcond } else { until }
     run.note_decision(reply, [], shown)?
     run.summaries[run.summaries.len() - 1].postcond_prob = shown
-    run.clock_steps(burst)
+    run.clock_steps(burst.start)
 
     let least = req.thresholds.postcond_min
     if until is .Some(p) && p < least {
@@ -473,8 +587,156 @@ priv fn Run.verify(
     run.at = burst.end
 }
 
-/// Ends the run with `halt`.
-priv fn Run.finish(mut run: Run, req: DesktopRunRequest, halt: Halt) -> DesktopRunResult
+// The sprint.
+
+/// Takes one step after another toward `goal`. Returns once it is achieved, or fails with what stopped it.
+priv fn Run.pursue(mut run: Run, req: DesktopRunRequest, goal: str, ignore: Vec<Rect>) -> Halt
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { Halt, ReflexError }
+{
+    let taken: Vec<str> = []
+    let retries: u32 = 0
+    run.at_ms = monotonic_ms()
+    loop {
+        run.check_time(req)?
+        if !run.current {
+            run.capture(req, ignore)?
+        }
+        let seen = run.judge(req, goal, taken)?
+        if seen.goal_done >= GOAL_DONE || (seen.action == "done" && seen.goal_done >= GOAL_AGREED) {
+            return Halt { status: .Done, reason: "the goal is achieved: ${seen.goal_done}" }
+        }
+        run.committed = .None
+        if seen.action == "done" {
+            fail Halt { status: .LowConfidence, reason: "nothing seems left to do, but the goal is not surely achieved: ${seen.goal_done}" }
+        }
+        if seen.action == "stuck" {
+            fail Halt { status: .TargetNotFound, reason: "nothing here seems to lead toward the goal" }
+        }
+        if run.at >= req.budget.max_steps.to_u64() {
+            fail Halt { status: .BudgetExhausted, reason: "all ${req.budget.max_steps} steps are used" }
+        }
+        let aim: Option<Aim> = if seen.is_aimed() { .Some(run.aim_sure(seen.target, req.thresholds)?) } else { .None }
+        let events = seen.events(aim, run.middle()?)?
+        let guard: InputGuard = if aim is .Some(a) { .Region { rects: [a.area], ignore: ignore.clone() } } else { .None }
+        let .Some(frame) = run.frame else { fail .Encode { detail: "no frame to act on" } }
+        let basis = frame.token.clone()
+        let what = seen.describe(aim)
+        let outcome = run.apply(req, basis, events, guard)?
+        let applied = applied_of(outcome)
+        if applied > 0 {
+            let summary = if aim is .Some(_) { "$what conf=${two_places(seen.target.confidence)}" } else { what.clone() }
+            run.credit_step(run.at, "do-${run.at}", applied, summary)
+            run.summaries[run.summaries.len() - 1].postcond_prob = .Some(seen.goal_done)
+            run.clock_steps(run.at)
+        }
+        if halted_by(outcome, events.len()) is .Some(halt) {
+            fail Halt { status: halt.status, reason: halt.reason.clone() }
+        }
+        let .Applied { now, .. } = outcome else {
+            run.check_retries(req, retries)?
+            retries += 1
+            continue
+        }
+        let aims: Vec<Aim> = if aim is .Some(a) { [a] } else { [] }
+        // What is typed belongs to the input: another text in the same field is no loop.
+        let name = if events.len() == 2 { "${seen.action} ${seen.text}" } else { seen.action.clone() }
+        let _ = run.see_effect(req, now, ignore, name, aims, what)?
+        taken.push(what)
+        run.at += 1
+        run.at_ms = monotonic_ms()
+        retries = 0
+    }
+}
+
+/// What the default model makes of the latest frame, or the stronger one where that is unsure.
+priv fn Run.judge(mut run: Run, req: DesktopRunRequest, goal: str, taken: Vec<str>) -> Judgement
+    needs { Decider, std.sys.Clock, std.sys.Fs }
+    fails { Halt, ReflexError }
+{
+    let seen = run.judge_with(req, req.default_model, goal, taken)?
+    let limits = req.thresholds
+    let doubtful = (seen.goal_done >= GOAL_DOUBT && seen.goal_done < GOAL_DONE)
+        || (seen.action == "done" && req.default_model is .Local)
+        || (seen.is_aimed() && doubt(seen.target, limits) is .Some(_))
+    if doubtful && req.escalate_model is .Some(stronger) && stronger != req.default_model {
+        return run.judge_with(req, stronger, goal, taken)?
+    }
+    seen
+}
+
+/// What `model` makes of the latest frame, after the steps `taken` toward `goal`.
+priv fn Run.judge_with(mut run: Run, req: DesktopRunRequest, model: ModelTier, goal: str, taken: Vec<str>) -> Judgement
+    needs { Decider, std.sys.Clock, std.sys.Fs }
+    fails { Halt, ReflexError }
+{
+    let (width, height) = run.frame_size()?
+    let reply = run.decide(req, DecideRequest {
+        model,
+        state: "A ${width}x$height application window. Goal: $goal. ${told_steps(taken)}",
+        images: [run.encoded()?],
+        questions: sprint_questions(goal),
+    })?
+    let .Choice { choice, .. } = find_answer(reply, "next_action")? else { fail wrong_answer("next_action") }
+    let .Box { rect, found, confidence } = find_answer(reply, "next_target")? else { fail wrong_answer("next_target") }
+    let .Text { text, .. } = find_answer(reply, "type_text")? else { fail wrong_answer("type_text") }
+    let typed = text ?? ""
+    let seen = Judgement {
+        goal_done: noul_answer(reply, "goal_done")?,
+        target: JournalBox { label: choice.clone(), rect, found, confidence },
+        action: choice,
+        text: if typed.trim().is_empty() { "" } else { typed },
+    }
+    let boxes: Vec<JournalBox> = if seen.is_aimed() { [seen.target.clone()] } else { [] }
+    run.note_decision(reply, boxes, .Some(seen.goal_done))?
+    seen
+}
+
+/// The last of the steps `taken`, in words for the model.
+priv fn told_steps(taken: Vec<str>) -> str {
+    if taken.is_empty() {
+        return "No step is completed yet."
+    }
+    let start = taken.len().saturating_sub(TOLD_STEPS)
+    let told = ["${i + 1}) ${taken[i]}" for i in start..taken.len()]
+    "Completed steps so far: ${std.text.join(told, "; ")}."
+}
+
+priv fn Judgement.is_aimed(seen: Judgement) -> bool {
+    seen.action is "click" | "double_click" | "type_into"
+}
+
+/// The input that the action takes, at `aim` or else in the `middle` of the target. Without a text to type, a field only
+/// gets the focus.
+priv fn Judgement.events(seen: Judgement, aim: Option<Aim>, middle: (f64, f64)) -> Vec<DesktopEvent> fails { ReflexError } {
+    let (x, y) = middle
+    match (seen.action, aim) {
+        ("click", .Some(a)) => [.Click { x: a.x, y: a.y }]
+        ("double_click", .Some(a)) => [.Click { x: a.x, y: a.y, clicks: 2 }]
+        ("type_into", .Some(a)) if seen.text.is_empty() => [.Click { x: a.x, y: a.y }]
+        ("type_into", .Some(a)) => [.Click { x: a.x, y: a.y }, .Type { text: seen.text.clone() }]
+        ("press_enter", _) => [.Key { key: "Return" }]
+        ("scroll_down", _) => [.Scroll { x, y, dx: 0.0, dy: SCROLL_STEP }]
+        ("scroll_up", _) => [.Scroll { x, y, dx: 0.0, dy: -SCROLL_STEP }]
+        _ => fail .Decider { err: .Decode { detail: "there is no action '${seen.action}'" } }
+    }
+}
+
+/// The action in a few words for people and for the next decision.
+priv fn Judgement.describe(seen: Judgement, aim: Option<Aim>) -> str {
+    let what = if seen.action == "type_into" && !seen.text.is_empty() { "type_into '${seen.text}'" } else { seen.action.clone() }
+    if aim is .Some(a) { "$what (${a.x.to_i64()}, ${a.y.to_i64()})" } else { what }
+}
+
+/// `p` from 0 to 1 with two decimal places.
+priv fn two_places(p: f64) -> str {
+    let hundredths = (p * 100.0 + 0.5).to_u64()
+    let rest = hundredths % 100
+    if rest < 10 { "${hundredths / 100}.0$rest" } else { "${hundredths / 100}.$rest" }
+}
+
+/// Ends the run of `total` steps with `halt`.
+priv fn Run.finish(mut run: Run, req: DesktopRunRequest, total: u64, halt: Halt) -> DesktopRunResult
     needs { Desktop, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
@@ -497,7 +759,7 @@ priv fn Run.finish(mut run: Run, req: DesktopRunRequest, halt: Halt) -> DesktopR
         run_id: run.run_id.clone(),
         status: halt.status,
         completed_steps: run.at.to_u32(),
-        total_steps: req.steps.len().to_u32(),
+        total_steps: total.to_u32(),
         stopped_at,
         input_committed: run.committed,
         events_applied: run.events_applied,
@@ -562,6 +824,13 @@ priv fn Run.check_calls(run: Run, req: DesktopRunRequest) needs { std.sys.Clock 
     }
 }
 
+/// Fails unless the target may be looked at again after it changed `retries` times.
+priv fn Run.check_retries(run: Run, req: DesktopRunRequest, retries: u32) fails { Halt } {
+    if retries >= req.budget.max_stale_retries {
+        fail Halt { status: .StaleExhausted, reason: "the target kept changing at step ${run.at}, after $retries retries" }
+    }
+}
+
 priv fn Run.decide(mut run: Run, req: DesktopRunRequest, move asked: DecideRequest) -> DecideResponse
     needs { Decider, std.sys.Clock }
     fails { Halt, ReflexError }
@@ -606,6 +875,15 @@ priv fn wall_ms() -> u64 needs { std.sys.Clock } {
 
 // Finding what to aim at.
 
+/// The token of the frame that the caller saw the point of `step` on. Without one it is a point of the latest frame, and
+/// so it is after the first round, which changed the target.
+priv fn point_token(step: ReflexStep, round: u32) -> Option<FrameToken> {
+    match step.at {
+        .Some(p) if round == 0 && !p.token.opaque.is_empty() => .Some(p.token.clone())
+        _ => .None
+    }
+}
+
 /// Where the steps from the one at hand to `end` aim. When a referent after the first step is not found for sure, the
 /// burst ends before it.
 priv fn Run.aim(mut run: Run, req: DesktopRunRequest, end: u64, round: u32) -> Burst
@@ -613,91 +891,125 @@ priv fn Run.aim(mut run: Run, req: DesktopRunRequest, end: u64, round: u32) -> B
     fails { Halt, ReflexError }
 {
     let start = run.at
-    let (token, width, height) = match run.frame {
-        .Some(f) => (f.token.clone(), f.width, f.height)
-        .None => fail .Encode { detail: "no frame to aim at" }
-    }
-    if req.steps[start].at is .Some(p) {
-        let area = Rect {
-            x: std.f64.floor(p.x - POINT_REACH).to_i32(), y: std.f64.floor(p.y - POINT_REACH).to_i32(),
-            width: (2.0 * POINT_REACH).to_u32(), height: (2.0 * POINT_REACH).to_u32(),
-        }
-        // The first round changes the target, so later ones go by the frame since.
-        let basis = if round == 0 { p.token.clone() } else { token }
-        return Burst { start, end, aims: [.Some(Aim { x: p.x, y: p.y, area })], basis }
-    }
-    let asked = [i for i in start..end if !req.steps[i].referent.is_empty()]
-    let boxes: Map<u64, JournalBox> = Map.new()
-    if !asked.is_empty() {
-        boxes = run.find_boxes(req, req.default_model, asked, start, end)?
-        let limits = req.thresholds
-        if req.escalate_model is .Some(stronger) && stronger != req.default_model {
-            let doubtful: Vec<u64> = []
-            for i in asked {
-                let .Some(b) = boxes.get_view(i) else { break }
-                if !b.found_by(limits) || b.confidence < std.num.min(limits.escalate_from, limits.box_conf_min) {
-                    // The burst ends here, whatever a stronger model makes of the rest.
-                    break
-                }
-                if b.confidence < limits.box_conf_min { doubtful.push(i) }
-            }
-            if !doubtful.is_empty() {
-                for (i, better) in run.find_boxes(req, stronger, doubtful, start, end)?.entries() {
-                    boxes.insert(i, better.clone())
-                }
-            }
-        }
-    }
+    let .Some(frame) = run.frame else { fail .Encode { detail: "no frame to aim at" } }
+    let basis = point_token(req.steps[start], round) ?? frame.token.clone()
+    let boxes = run.seek(req, sought_of(req.steps, start, end), start, end)?
     let aims: Vec<Option<Aim>> = []
     for i in start..end {
-        let .Some(b) = boxes.get_view(i) else {
+        if req.steps[i].at is .Some(p) {
+            aims.push(.Some(aim_point(p.x, p.y)))
+            continue
+        }
+        let .Some(b) = boxes.get_view("target_$i") else {
             aims.push(.None)
             continue
         }
-        let sure = b.found_by(req.thresholds) && b.confidence >= req.thresholds.box_conf_min
-        if sure && b.rect is .Some(rect) {
-            aims.push(.Some(aim_at(rect, width, height)))
-            continue
+        if i > start && doubt(b, req.thresholds) is .Some(_) {
+            return Burst { start, end: i, aims, basis }
         }
-        if i > start {
-            return Burst { start, end: i, aims, basis: token }
-        }
-        if b.found_by(req.thresholds) {
-            fail Halt { status: .LowConfidence, reason: "not sure enough of '${b.label}': ${b.confidence}" }
-        }
-        fail Halt { status: .TargetNotFound, reason: "'${b.label}' is not there: ${b.found}" }
+        aims.push(.Some(run.aim_sure(b, req.thresholds)?))
     }
-    Burst { start, end, aims, basis: token }
+    let to: Option<Aim> = if req.steps[start].action is .Drag { to_x, to_y, .. } {
+        if to_x is .Some(x) && to_y is .Some(y) {
+            .Some(aim_point(x, y))
+        } else {
+            let .Some(b) = boxes.get_view("to_$start") else { fail wrong_answer("to_$start") }
+            .Some(run.aim_sure(b, req.thresholds)?)
+        }
+    } else {
+        .None
+    }
+    Burst { start, end, aims, to, basis }
+}
+
+/// What the model has to find for the steps `start..end`.
+priv fn sought_of(steps: Vec<ReflexStep>, start: u64, end: u64) -> Vec<Sought> {
+    let sought: Vec<Sought> = []
+    for i in start..end {
+        let step = steps[i]
+        if step.at is .None && !step.referent.is_empty() {
+            sought.push(Sought { name: "target_$i", referent: step.referent.clone() })
+        }
+        if step.action is .Drag { to_referent, to_x, to_y, .. } && (to_x is .None || to_y is .None) {
+            sought.push(Sought { name: "to_$i", referent: to_referent.clone() })
+        }
+    }
+    sought
+}
+
+/// Finds all of `sought` in one decision, and has the stronger model look again for what the default one is unsure of.
+priv fn Run.seek(mut run: Run, req: DesktopRunRequest, sought: Vec<Sought>, start: u64, end: u64) -> Map<str, JournalBox>
+    needs { Decider, std.sys.Clock, std.sys.Fs }
+    fails { Halt, ReflexError }
+{
+    if sought.is_empty() {
+        return Map.new()
+    }
+    let boxes = run.find_boxes(req, req.default_model, sought, start, end)?
+    let limits = req.thresholds
+    if req.escalate_model is .Some(stronger) && stronger != req.default_model {
+        let doubtful: Vec<Sought> = []
+        for s in sought {
+            let .Some(b) = boxes.get_view(s.name) else { break }
+            if !b.found_by(limits) || b.confidence < std.num.min(limits.escalate_from, limits.box_conf_min) {
+                // The burst ends here, whatever a stronger model makes of the rest.
+                break
+            }
+            if b.confidence < limits.box_conf_min { doubtful.push(s.clone()) }
+        }
+        if !doubtful.is_empty() {
+            for (name, better) in run.find_boxes(req, stronger, doubtful, start, end)?.entries() {
+                boxes.insert(name.clone(), better.clone())
+            }
+        }
+    }
+    boxes
+}
+
+/// Why `b` is not good enough to aim at, if it is not.
+priv fn doubt(b: JournalBox, limits: ReflexThresholds) -> Option<Halt> {
+    if !b.found_by(limits) {
+        .Some(Halt { status: .TargetNotFound, reason: "'${b.label}' is not there: ${b.found}" })
+    } else if b.confidence < limits.box_conf_min {
+        .Some(Halt { status: .LowConfidence, reason: "not sure enough of '${b.label}': ${b.confidence}" })
+    } else {
+        .None
+    }
+}
+
+/// The middle of `b` on the latest frame, unless that is in doubt.
+priv fn Run.aim_sure(run: Run, b: JournalBox, limits: ReflexThresholds) -> Aim fails { Halt, ReflexError } {
+    if doubt(b, limits) is .Some(halt) {
+        fail Halt { status: halt.status, reason: halt.reason.clone() }
+    }
+    let .Some(rect) = b.rect else { fail wrong_answer(b.label) }
+    let (width, height) = run.frame_size()?
+    aim_at(rect, width, height)
 }
 
 priv fn JournalBox.found_by(b: JournalBox, limits: ReflexThresholds) -> bool {
     b.rect is .Some(_) && b.found >= limits.box_found_min
 }
 
-/// Asks `model` in one decision for the referents of the steps `asked`, among those of `start..end`.
-priv fn Run.find_boxes(mut run: Run, req: DesktopRunRequest, model: ModelTier, asked: Vec<u64>, start: u64, end: u64) -> Map<u64, JournalBox>
+/// Asks `model` in one decision for all of `sought`, which the steps `start..end` act on.
+priv fn Run.find_boxes(mut run: Run, req: DesktopRunRequest, model: ModelTier, sought: Vec<Sought>, start: u64, end: u64) -> Map<str, JournalBox>
     needs { Decider, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
 {
-    let (width, height) = match run.frame {
-        .Some(f) => (f.width, f.height)
-        .None => fail .Encode { detail: "no frame to look at" }
-    }
+    let (width, height) = run.frame_size()?
     let reply = run.decide(req, DecideRequest {
         model,
         state: "A ${width}x$height application window. The next action is: ${describe_steps(req.steps, start, end)}.",
         images: [run.encoded()?],
-        questions: [
-            NamedQuestion { name: "target_$i", question: .Box { instructions: req.steps[i].referent.clone() } } for i in asked
-        ],
+        questions: [NamedQuestion { name: s.name.clone(), question: .Box { instructions: s.referent.clone() } } for s in sought],
     })?
-    let found_boxes: Map<u64, JournalBox> = Map.new()
+    let found_boxes: Map<str, JournalBox> = Map.new()
     let journaled: Vec<JournalBox> = []
-    for i in asked {
-        let .Box { rect, found, confidence } = find_answer(reply, "target_$i")? else { fail wrong_answer("target_$i") }
-        let b = JournalBox { label: req.steps[i].referent.clone(), rect, found, confidence }
+    for s in sought {
+        let .Box { rect, found, confidence } = find_answer(reply, s.name)? else { fail wrong_answer(s.name) }
+        let b = JournalBox { label: s.referent.clone(), rect, found, confidence }
         journaled.push(b.clone())
-        found_boxes.insert(i, b)
+        found_boxes.insert(s.name.clone(), b)
     }
     run.note_decision(reply, journaled, .None)?
     found_boxes
@@ -717,17 +1029,25 @@ priv fn aim_at(b: NormBox, width: u32, height: u32) -> Aim {
     }
 }
 
-priv fn placed(aims: Vec<Option<Aim>>) -> Vec<Aim> {
+/// A point that no model found.
+priv fn aim_point(x: f64, y: f64) -> Aim {
+    let side = (2.0 * POINT_REACH).to_u32()
+    let (left, top) = (std.f64.floor(x - POINT_REACH).to_i32(), std.f64.floor(y - POINT_REACH).to_i32())
+    Aim { x, y, area: Rect { x: left, y: top, width: side, height: side } }
+}
+
+/// All that the burst aims at, with where its drag ends.
+priv fn Burst.placed(b: Burst) -> Vec<Aim> {
     let known: Vec<Aim> = []
-    for aim in aims {
+    for aim in b.aims {
         if aim is .Some(a) { known.push(a) }
     }
+    if b.to is .Some(a) { known.push(a) }
     known
 }
 
-/// The grid cells of the edges of all `aims` together.
-priv fn aimed_cells(aims: Vec<Option<Aim>>) -> (i32, i32, i32, i32) {
-    let known = placed(aims)
+/// The grid cells of the edges of all `known` together.
+priv fn aimed_cells(known: Vec<Aim>) -> (i32, i32, i32, i32) {
     if known.is_empty() {
         return (-1, -1, -1, -1)
     }
@@ -754,12 +1074,22 @@ priv fn event_count(action: Action, aim: Option<Aim>) -> u64 {
     if action is .Type { .. } | .Key { .. } && aim is .Some(_) { 2 } else { 1 }
 }
 
-priv fn push_events(mut events: Vec<DesktopEvent>, action: Action, aim: Option<Aim>) fails { ReflexError } {
+/// Adds the input for `action` at `aim`, which a drag takes on to `to`. A scroll without an aim goes to the `middle`.
+priv fn push_events(mut events: Vec<DesktopEvent>, action: Action, aim: Option<Aim>, to: Option<Aim>, middle: (f64, f64))
+    fails { ReflexError }
+{
     match (action, aim) {
+        (.Drag { button, steps, .. }, .Some(a)) => {
+            let .Some(b) = to else { fail .InvalidInput { detail: "a drag without an end" } }
+            events.push(.Drag { x1: a.x, y1: a.y, x2: b.x, y2: b.y, button: button.clone(), steps })
+        }
         (.Click { button, clicks }, .Some(a)) => events.push(.Click { x: a.x, y: a.y, button: button.clone(), clicks })
         (.DoubleClick { button }, .Some(a)) => events.push(.Click { x: a.x, y: a.y, button: button.clone(), clicks: 2 })
         (.Move, .Some(a)) => events.push(.Move { x: a.x, y: a.y })
-        (.Scroll { dx, dy }, .Some(a)) => events.push(.Scroll { x: a.x, y: a.y, dx, dy })
+        (.Scroll { dx, dy }, _) => {
+            let (x, y) = if aim is .Some(a) { (a.x, a.y) } else { middle }
+            events.push(.Scroll { x, y, dx, dy })
+        }
         (.Type { text, redact }, _) => {
             if aim is .Some(a) { events.push(.Click { x: a.x, y: a.y }) }
             events.push(.Type { text: text.clone(), redact })
@@ -781,6 +1111,7 @@ priv fn describe_step(step: ReflexStep) -> str {
     let what = match step.action {
         .Click { button, clicks } => if clicks == 1 { "$button click" } else { "$clicks $button clicks" }
         .DoubleClick { button } => "$button double click"
+        .Drag { button, .. } => "$button drag"
         .Move => "move the pointer"
         .Scroll { dx, dy } => "scroll by $dx, $dy"
         .Type { redact: true, .. } => "type a secret"
@@ -791,7 +1122,13 @@ priv fn describe_step(step: ReflexStep) -> str {
             "press ${std.text.join(chord, "+")}"
         }
     }
-    if step.at is .Some(p) { "$what at ${p.x}, ${p.y}" } else if step.referent.is_empty() { what } else { "$what on ${step.referent}" }
+    let where = if step.at is .Some(p) { " at ${p.x}, ${p.y}" } else if step.referent.is_empty() { "" } else { " on ${step.referent}" }
+    let to = match step.action {
+        .Drag { to_x: .Some(x), to_y: .Some(y), .. } => " to $x, $y"
+        .Drag { to_referent, .. } => " to $to_referent"
+        _ => ""
+    }
+    "$what$where$to"
 }
 
 // Questions and answers. The words are those of the Phase 0 evaluation, which the thresholds rest on.
@@ -805,6 +1142,37 @@ priv fn condition_question(name: str, condition: str) -> NamedQuestion {
             false_criteria: .Some("The described postcondition did NOT occur or nothing meaningfully changed."),
         },
     }
+}
+
+/// What a sprint asks about every frame.
+priv fn sprint_questions(goal: str) -> Vec<NamedQuestion> {
+    [
+        NamedQuestion {
+            name: "goal_done",
+            question: .Noul {
+                instructions: "Has the user's goal been completely achieved and is the final result visibly shown on screen? Goal: $goal",
+            },
+        },
+        NamedQuestion {
+            name: "next_action",
+            question: .Choice {
+                instructions: "Which single UI action makes the best immediate next step toward the goal: $goal?",
+                options: [ChoiceOption { name: name.clone(), description: about.clone() } for (name, about) in SPRINT_ACTIONS],
+            },
+        },
+        NamedQuestion {
+            name: "next_target",
+            question: .Box {
+                instructions: "The single UI element (button, input field, menu item, cell, icon, or link) to act on next to achieve the goal: $goal",
+            },
+        },
+        NamedQuestion {
+            name: "type_text",
+            question: .Text {
+                instructions: "If the next action is typing text into a field, extract the exact short text string from the goal to type now.",
+            },
+        },
+    ]
 }
 
 priv fn find_answer(reply: DecideResponse, name: str) -> Answer fails { ReflexError } {
@@ -843,6 +1211,17 @@ priv fn Run.capture(mut run: Run, req: DesktopRunRequest, ignore: Vec<Rect>)
     }
     run.show(move frame)
     if event is .Some(e) { run.note(e)? }
+}
+
+priv fn Run.frame_size(run: Run) -> (u32, u32) fails { ReflexError } {
+    let .Some(frame) = run.frame else { fail .Encode { detail: "no frame to look at" } }
+    (frame.width, frame.height)
+}
+
+/// The middle of the latest frame.
+priv fn Run.middle(run: Run) -> (f64, f64) fails { ReflexError } {
+    let (width, height) = run.frame_size()?
+    (width.to_f64() / 2.0, height.to_f64() / 2.0)
 }
 
 priv fn Run.show(mut run: Run, move frame: DesktopFrame) {

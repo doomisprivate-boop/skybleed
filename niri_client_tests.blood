@@ -1,0 +1,465 @@
+/// Tests of the client of niri: what it reads and writes, and a whole exchange with a scripted compositor on real sockets.
+namespace skybleed
+
+/// What niri 26.04 answers, cut down to one mode and one window for each kind.
+priv const OUTPUTS_LINE: str = r#"{"Ok":{"Outputs":{"DP-4":{"name":"DP-4","make":"PNP(BNQ)","model":"BenQ RD320U","serial":null,"physical_size":[700,390],"modes":[{"width":3840,"height":2160,"refresh_rate":59997,"is_preferred":true}],"current_mode":0,"is_custom_mode":false,"vrr_supported":false,"vrr_enabled":false,"logical":{"x":0,"y":0,"width":1920,"height":1080,"scale":2.0,"transform":"Normal"}},"HDMI-A-2":{"name":"HDMI-A-2","logical":{"x":-1920,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":"Normal"}},"DP-5":{"name":"DP-5","current_mode":null,"logical":null}}}}"#
+priv const WORKSPACES_LINE: str = r#"{"Ok":{"Workspaces":[{"id":3,"idx":1,"name":null,"output":"HDMI-A-2","is_urgent":false,"is_active":true,"is_focused":false,"active_window_id":12},{"id":4,"idx":2,"name":"web","output":"DP-4","is_urgent":false,"is_active":true,"is_focused":true,"active_window_id":947},{"id":9,"idx":1,"name":null,"output":null,"is_urgent":false,"is_active":false,"is_focused":false,"active_window_id":null}]}}"#
+priv const WINDOWS_LINE: str = r#"{"Ok":{"Windows":[{"id":947,"title":"Flights – Chrome","app_id":"google-chrome","pid":4242,"workspace_id":4,"is_focused":true,"is_floating":false,"is_urgent":false,"layout":{"pos_in_scrolling_layout":[1,1],"tile_size":[1904.0,1040.0],"window_size":[1900,1036],"tile_pos_in_workspace_view":null,"window_offset_in_tile":[2.0,2.0]},"focus_timestamp":{"secs":1,"nanos":2}},{"id":12,"title":null,"app_id":null,"pid":null,"workspace_id":null,"is_focused":false}]}}"#
+
+test "niri client: outputs, workspaces and windows of niri 26.04 are read, whatever else they tell" {
+    assert outputs_of(OUTPUTS_LINE, WORKSPACES_LINE)? == [
+        NiriOutputInfo { name: "DP-4", logical_x: 0, logical_y: 0, logical_width: 1920, logical_height: 1080, scale: 2.0, focused: true },
+        NiriOutputInfo { name: "HDMI-A-2", logical_x: -1920, logical_y: 0, logical_width: 1920, logical_height: 1080, scale: 1.0 },
+    ]
+    assert windows_of(WINDOWS_LINE, WORKSPACES_LINE)? == [
+        NiriWindowInfo {
+            id: 947, app_id: "google-chrome", title: "Flights – Chrome", workspace_id: .Some(4), output: .Some("DP-4"), width: 1900,
+            height: 1036, focused: true,
+        },
+        NiriWindowInfo { id: 12, app_id: "", title: "", width: 0, height: 0 },
+    ]
+    for line in [r#"{"Err":"no"}"#, "{}", "nonsense", r#"{"Ok":"Handled"}"#] {
+        assert (try windows_of(line, WORKSPACES_LINE)) is .Err(.Protocol { .. })
+    }
+}
+
+test "niri client: every format becomes RGBA" {
+    // One line of two pixels, of which only the first counts: 1, 2, 3 and alpha 4 as they lie in memory.
+    let raw: Vec<u8> = [1, 2, 3, 4, 9, 9, 9, 9]
+    let cases: Vec<(u32, Vec<u8>)> = [
+        (ARGB8888, [3, 2, 1, 4]), (XRGB8888, [3, 2, 1, 255]), (ABGR8888, [1, 2, 3, 4]), (XBGR8888, [1, 2, 3, 255]),
+    ]
+    for (format, rgba) in cases {
+        assert rgba_of(raw, ShotLayout { format, width: 1, height: 1, stride: 8 }, false, 1) == rgba
+    }
+}
+
+test "niri client: a picture upside down is turned, with its damage" {
+    let b = ShotLayout { format: XBGR8888, width: 1, height: 3, stride: 4 }
+    let raw: Vec<u8> = [1, 1, 1, 0, 2, 2, 2, 0, 3, 3, 3, 0]
+    assert rgba_of(raw, b, true, 1) == [3, 3, 3, 255, 2, 2, 2, 255, 1, 1, 1, 255]
+    assert frame_damage(Rect { x: 0, y: 0, width: 1, height: 1 }, b, true, 1) == Rect { x: 0, y: 2, width: 1, height: 1 }
+}
+
+test "niri client: a picture of a HiDPI output comes down to logical pixels" {
+    let b = ShotLayout { format: XBGR8888, width: 4, height: 2, stride: 16 }
+    let raw: Vec<u8> = [
+        0, 10, 100, 0, 2, 10, 101, 0, 255, 0, 0, 0, 255, 0, 0, 0,
+        4, 10, 102, 0, 6, 11, 103, 0, 255, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    assert rgba_of(raw, b, false, 2) == [3, 10, 102, 255, 191, 0, 0, 255]
+    let big = ShotLayout { width: 3840, height: 2160, ..b }
+    for (logical, by) in [((1920u32, 1080u32), 2u32), ((3840, 2160), 1), ((1280, 720), 3), ((2560, 1440), 1), ((1920, 2160), 1), ((0, 0), 1)] {
+        assert shrink_by(big, logical) == by
+    }
+    assert frame_damage(Rect { x: 3, y: 5, width: 2, height: 1 }, big, false, 2) == Rect { x: 1, y: 2, width: 2, height: 1 }
+    for bad in [ShotLayout { stride: 15, ..b }, ShotLayout { height: 0, ..b }, ShotLayout { width: 0, ..b }, ShotLayout { stride: 4_000_000_000, ..b }] {
+        assert (try shot_len(bad)) is .Err(.Protocol { .. })
+    }
+}
+
+test "niri client: every ASCII character has its key, and no other" {
+    let expected: Vec<(u8, u32, bool)> = [
+        ('a', 30, false), ('Z', 44, true), ('1', 2, false), ('!', 2, true), ('0', 11, false), (')', 11, true), ('-', 12, false),
+        ('_', 12, true), ('+', 13, true), ('{', 26, true), ('|', 43, true), ('"', 40, true), (':', 39, true), ('~', 41, true),
+        ('<', 51, true), ('?', 53, true), ('$', 5, true), ('@', 3, true), (' ', 57, false), ('\n', 28, false), ('\t', 15, false),
+    ]
+    for (c, code, shift) in expected {
+        assert ascii_stroke(c) == .Some(KeyStroke { code, shift })
+    }
+    let seen: Vec<KeyStroke> = []
+    for c in 32u8..127 {
+        let .Some(stroke) = ascii_stroke(c) else { assert false; return }
+        assert !seen.contains(stroke)
+        seen.push(stroke)
+    }
+    for c in [0u8, 13, 27, 127, 128, 255] {
+        assert ascii_stroke(c) is .None
+    }
+}
+
+test "niri client: chords hold their modifiers, and take the names people use" {
+    let chord: Vec<DeviceMove> = [
+        .Key { code: 29, pressed: true }, .Key { code: 42, pressed: true }, .Mods { mask: 5 }, .Key { code: 25, pressed: true },
+        .Key { code: 25, pressed: false }, .Key { code: 42, pressed: false }, .Key { code: 29, pressed: false }, .Mods { mask: 0 },
+    ]
+    assert chord_moves("p", ["Ctrl", "Shift"])? == chord
+    assert chord_moves("P", ["control"])? == chord
+    for (key, code) in [("Enter", 28u32), ("Return", 28), ("Esc", 1), ("escape", 1), ("F5", 63), ("PageDown", 109), ("Super", 125), ("/", 53)] {
+        assert chord_moves(key, [])? == [
+            .Mods { mask: 0 }, .Key { code, pressed: true }, .Key { code, pressed: false }, .Mods { mask: 0 },
+        ]
+    }
+    assert chord_moves("a", ["Super", "Alt"])?.contains(DeviceMove.Mods { mask: 72 })
+    for (key, mods) in [("Nope", Vec<str>.new()), ("ż", []), ("", []), ("a", ["Hyper"])] {
+        assert (try chord_moves(key, mods)) is .Err(.Protocol { .. })
+    }
+    for bad in [DesktopEvent.Click { x: 1.0, y: 1.0, button: "side" }, .Type { text: "zażółć" }] {
+        assert (try device_moves([.Key { key: "a" }, bad.clone()])) is .Err(.Protocol { .. })
+    }
+}
+
+test "niri client: a drag has a moment before each move and before its end" {
+    let parts = device_moves([.Move { x: 0.0, y: 0.0 }, .Drag { x1: 10.0, y1: 20.0, x2: 30.0, y2: 0.0, steps: 2 }, .Move { x: 1.0, y: 1.0 }])?
+    assert parts == [
+        [.Point { x: 0.0, y: 0.0 }, .Point { x: 10.0, y: 20.0 }, .Button { code: 272, pressed: true }],
+        [.Point { x: 20.0, y: 10.0 }],
+        [.Point { x: 30.0, y: 0.0 }],
+        [.Button { code: 272, pressed: false }, .Point { x: 1.0, y: 1.0 }],
+    ]
+}
+
+test "niri client: points are sent in sixteenths of a pixel, and stay on the output" {
+    for (v, part) in [(0.0f64, 0u32), (0.5, 8), (100.03125, 1601), (99.99, 1600), (1919.99, 30719), (5000.0, 30719), (-3.0, 0)] {
+        assert pointer_part(v, 1920 * POINTER_PARTS) == part
+    }
+}
+
+// A scripted compositor.
+
+/// The compositor's end of a connection.
+priv struct FakeNiri {
+    /// Names of interfaces by object ID.
+    objects: Map<u32, str>
+    /// The descriptor of the pool, once there is one.
+    pool: i32 = -1
+    /// The output of each virtual pointer and frame.
+    outputs: Map<u32, u32>
+    /// What was asked for, in order.
+    log: Vec<str> = []
+}
+
+/// Its outputs are `DP-4`, whose pictures are 4x2 pixels, and `HDMI-A-2`, which cannot be captured and whose pointer it
+/// takes for an error.
+priv const FAKE_GLOBALS: [(str, u32); 8] = [
+    ("wl_compositor", 6), ("wl_shm", 1), ("wl_seat", 9), ("wl_output", 4), ("wl_output", 4), ("zwlr_screencopy_manager_v1", 3),
+    ("zwlr_virtual_pointer_manager_v1", 2), ("zwp_virtual_keyboard_manager_v1", 1),
+]
+
+/// Serves one client with the first `globals` of [[FAKE_GLOBALS]] until it hangs up, and returns what it asked for.
+priv fn serve_fake_niri(listener: std.os.Fd, globals: u64) -> Vec<str>
+    needs { std.sys.Unix, std.sys.Net, bwl.ScmSys }
+    fails { std.sys.IoError, std.os.Errno, bwl.WireError }
+{
+    let peer = std.sys.Unix.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let sock = peer.borrow().raw_fd()
+    let c = FakeNiri { objects: Map.new(), outputs: Map.new() }
+    c.objects.insert(1, "wl_display")
+    let rx = bwl.ConnBuf.new()
+    let bytes: [u8; 4096] = [0; 4096]
+    let fds: [i32; 4] = [-1; 4]
+    loop {
+        let got = bwl.scm_recv_raw(sock, mut bytes, mut fds) catch { std.os.Errno { .. } => break }
+        if got.bytes == 0 { break }
+        rx.push_rx(bytes[..got.bytes], fds[..got.fds])
+        while rx.peek_frame()? is .Some(header) {
+            let w = bwl.WireWriter.new()
+            let r = bwl.WireReader.begin(rx.rx_bytes_view(), 0, 0)?
+            let used = c.answer(header.object_id, header.opcode, mut r, rx.rx_bytes_view(), rx.rx_fds_view(), globals, mut w)?
+            rx.consume_rx(header.size.to_u64(), used)
+            if w.bytes.len() > 0 { let _ = bwl.scm_send_raw(sock, w.bytes.view_of(), []) catch { std.os.Errno { .. } => 0 } }
+        }
+    }
+    if c.pool >= 0 { std.sys.Net.close_quiet(move std.os.from_raw(c.pool)) }
+    c.log.clone()
+}
+
+/// [[serve_fake_niri]] whose log tells its own failure.
+priv fn watch_fake_niri(listener: std.os.Fd, globals: u64) -> Vec<str> needs { std.sys.Unix, std.sys.Net, bwl.ScmSys } {
+    serve_fake_niri(listener, globals) catch {
+        std.sys.IoError { kind, .. } => ["cannot serve: ${kind.message()}"]
+        std.os.Errno { code } => ["cannot serve: error $code"]
+        e => ["cannot serve: $e"]
+    }
+}
+
+/// Answers one request into `w`, and returns how many descriptors it used.
+priv fn FakeNiri.answer(mut c: FakeNiri, id: u32, opcode: u16, mut r: bwl.WireReader, data: [u8], fds: [i32], globals: u64, mut w: bwl.WireWriter) -> u64
+    needs { std.sys.Net, bwl.ScmSys }
+    fails { std.os.Errno, bwl.WireError }
+{
+    let interface = c.objects.lookup(id) ?? "nothing"
+    match interface {
+        "wl_display" => match bwl.proto.wayland.decode_wl_display_request(opcode, mut r, data, fds)? {
+            .Some(.Sync { callback }) => {
+                bwl.proto.wayland.encode_wl_callback_done(mut w, callback, 0)?
+                bwl.proto.wayland.encode_wl_display_delete_id(mut w, 1, callback)?
+            }
+            .Some(.GetRegistry { registry }) => {
+                c.objects.insert(registry, "wl_registry")
+                for i in 0..globals {
+                    let (name, version) = FAKE_GLOBALS[i]
+                    bwl.proto.wayland.encode_wl_registry_global(mut w, registry, i.to_u32() + 1, name, version)?
+                }
+            }
+            .None => c.log.push("unknown request to wl_display")
+        }
+        "wl_registry" => {
+            if bwl.proto.wayland.decode_wl_registry_request(opcode, mut r, data, fds)? is .Some(.Bind { name, id: made }) {
+                c.objects.insert(made.id, made.interface.clone())
+                c.log.push("bind ${made.interface} ${made.version}")
+                if made.interface == "wl_output" {
+                    bwl.proto.wayland.encode_wl_output_mode(mut w, made.id, 1, 3840, 2160, 59997)?
+                    bwl.proto.wayland.encode_wl_output_scale(mut w, made.id, 2)?
+                    bwl.proto.wayland.encode_wl_output_name(mut w, made.id, if name == 4 { "DP-4" } else { "HDMI-A-2" })?
+                    bwl.proto.wayland.encode_wl_output_done(mut w, made.id)?
+                    c.outputs.insert(made.id, name)
+                }
+                if made.interface == "wl_shm" { bwl.proto.wayland.encode_wl_shm_format(mut w, made.id, 0)? }
+            }
+        }
+        "wl_shm" => {
+            if bwl.proto.wayland.decode_wl_shm_request(opcode, mut r, data, fds)? is .Some(.CreatePool { id: pool, fd, size }) {
+                c.objects.insert(pool, "wl_shm_pool")
+                c.pool = fd
+                c.log.push("pool $size")
+            }
+        }
+        "wl_shm_pool" => {
+            let asked = bwl.proto.wayland.decode_wl_shm_pool_request(opcode, mut r, data, fds)?
+            if asked is .Some(.CreateBuffer { id: buffer, offset, width, height, stride, format }) {
+                c.objects.insert(buffer, "wl_buffer")
+                c.log.push("buffer $offset ${width}x$height $stride $format")
+            }
+        }
+        "wl_buffer" => {
+            c.log.push("buffer gone")
+            bwl.proto.wayland.encode_wl_display_delete_id(mut w, 1, id)?
+        }
+        "zwlr_screencopy_manager_v1" => {
+            let asked = bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_manager_v1_request(opcode, mut r, data, fds)?
+            if asked is .Some(.CaptureOutput { frame, overlay_cursor, output }) {
+                c.objects.insert(frame, "frame")
+                c.outputs.insert(frame, c.outputs.lookup(output) ?? 0)
+                c.log.push("capture $overlay_cursor")
+                // A format that is not known here comes first.
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer(mut w, frame, 0x30335258, 4, 2, 16)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer(mut w, frame, 1, 4, 2, 16)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_linux_dmabuf(mut w, frame, 0x34325258, 4, 2)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_buffer_done(mut w, frame)?
+            }
+        }
+        "frame" => match bwl.proto.wlr_screencopy_v1.decode_zwlr_screencopy_frame_v1_request(opcode, mut r, data, fds)? {
+            .Some(.Destroy) => {
+                c.log.push("frame gone")
+                bwl.proto.wayland.encode_wl_display_delete_id(mut w, 1, id)?
+            }
+            .Some(asked) => {
+                if c.outputs.lookup(id) != .Some(4) {
+                    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_failed(mut w, id)?
+                    return r.fd_cursor()
+                }
+                // Blue, green, red: 10, 20, 30 on the left and 50, 60, 70 on the right.
+                let pixels: Vec<u8> = []
+                for _ in 0..2 {
+                    for v in [10u8, 10, 50, 50] {
+                        for part in [v, v + 10, v + 20, 0] { pixels.push(part) }
+                    }
+                }
+                bwl.scm_pwrite_exact(c.pool, pixels, 0)?
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_flags(mut w, id, 0)?
+                if asked is .CopyWithDamage { .. } {
+                    bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_damage(mut w, id, 2, 0, 2, 2)?
+                }
+                bwl.proto.wlr_screencopy_v1.encode_zwlr_screencopy_frame_v1_ready(mut w, id, 0, 1, 2)?
+            }
+            .None => c.log.push("unknown request to a frame")
+        }
+        "zwlr_virtual_pointer_manager_v1" => {
+            let asked = bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_manager_v1_request(opcode, mut r, data, fds)?
+            if asked is .Some(.CreateVirtualPointerWithOutput { output: .Some(output), id: pointer, .. }) {
+                let on = c.outputs.lookup(output) ?? 0
+                c.objects.insert(pointer, "pointer")
+                c.outputs.insert(pointer, on)
+                c.log.push("pointer on $on")
+            }
+        }
+        "pointer" => {
+            if c.outputs.lookup(id) != .Some(4) {
+                bwl.proto.wayland.encode_wl_display_error(mut w, 1, id, 7, "not here")?
+                return 0
+            }
+            c.log.push(match bwl.proto.wlr_virtual_pointer_v1.decode_zwlr_virtual_pointer_v1_request(opcode, mut r, data, fds)? {
+                .Some(.MotionAbsolute { x, y, x_extent, y_extent, .. }) => "to $x/$x_extent $y/$y_extent"
+                .Some(.Button { button, state, .. }) => "button $button $state"
+                .Some(.Axis { axis, value, .. }) => "axis $axis ${value.to_f64()}"
+                .Some(.AxisSource { axis_source }) => "source $axis_source"
+                .Some(.Frame) => "."
+                _ => "unknown request to a pointer"
+            })
+        }
+        "zwp_virtual_keyboard_manager_v1" => {
+            let asked = bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_manager_v1_request(opcode, mut r, data, fds)?
+            if asked is .Some(.CreateVirtualKeyboard { id: keyboard, .. }) {
+                c.objects.insert(keyboard, "keyboard")
+                c.log.push("keyboard")
+            }
+        }
+        "keyboard" => {
+            let told: str = match bwl.proto.virtual_keyboard_v1.decode_zwp_virtual_keyboard_v1_request(opcode, mut r, data, fds)? {
+                .Some(.Keymap { format, fd, size }) => {
+                    let text = Vec.filled<u8>(size.to_u64(), 1)
+                    let read = try bwl.scm_pread_exact(fd, mut text.slice_mut(0, size.to_u64()), 0)
+                    std.sys.Net.close_quiet(move std.os.from_raw(fd))
+                    let whole = std.bytes.of_str(bwl.MINIMAL_XKB_KEYMAP)
+                    whole.push(0)
+                    "keymap $format ${read.is_ok() && text == whole}"
+                }
+                .Some(.Key { key, state, .. }) => "key $key $state"
+                .Some(.Modifiers { mods_depressed, .. }) => "mods $mods_depressed"
+                _ => "unknown request to a keyboard"
+            }
+            c.log.push(told)
+        }
+        _ => c.log.push("request to $interface")
+    }
+    r.fd_cursor()
+}
+
+/// Answers `lines` to as many connections in turn, and returns what each one asked.
+priv fn serve_lines(listener: std.os.Fd, lines: Vec<str>) -> Vec<str>
+    needs { std.sys.Unix, std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let asked: Vec<str> = []
+    for line in lines {
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let got = std.bytes.Bytes.new()
+        while !(got.to_str() ?? "").ends_with("\n") {
+            if std.sys.Net.recv_upto(peer, mut got, 4096)? == 0 { break }
+        }
+        asked.push((got.to_str() ?? "").trim())
+        std.sys.Net.send(peer, std.bytes.of_str(line))?
+    }
+    asked
+}
+
+/// What a client of the scripted compositor does.
+priv fn use_fake_niri(niri: str, wayland: str) -> Vec<NiriCapture>
+    needs { std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Fs, bwl.ScmSys }
+    fails { NiriClientError }
+{
+    let link = NiriLink.open(.Some(niri.clone()), .Some(wayland.clone()))?
+    provide { NiriTransport.Live(move link) } {
+        let taken: Vec<NiriCapture> = [NiriTransport.capture_output("DP-4", false)?, NiriTransport.capture_output("DP-4", true)?]
+        // Another output is none, a capture may fail, and neither ends the connection.
+        assert (try NiriTransport.capture_output("DP-9", false)) is .Err(.NotFound { .. })
+        assert (try NiriTransport.capture_output("HDMI-A-2", false)) is .Err(.Io { .. })
+        assert (try NiriTransport.send_events("DP-4", 2, 1, [.Move { x: 0.0, y: 0.0 }, .Key { key: "Nope" }])) is .Err(.Protocol { .. })
+        NiriTransport.send_events("DP-4", 2, 1, [
+            .Click { x: 1.5, y: 0.25, clicks: 2 }, .Scroll { x: 0.0, y: 0.0, dx: -1.5, dy: 45.0 }, .Type { text: "A1" }, .Key { key: "c", mods: ["Ctrl"] },
+        ])?
+        NiriTransport.send_events("DP-4", 2, 1, [.Drag { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.5, button: "right", steps: 1 }])?
+        let refused = try NiriTransport.send_events("HDMI-A-2", 2, 1, [.Move { x: 0.0, y: 0.0 }])
+        assert refused is .Err(.Protocol { .. }) && "$refused".contains("not here")
+        assert (try NiriTransport.capture_output("DP-4", false)) is .Err(.Io { .. })
+        taken
+    }
+}
+
+@timeout(ms: 20000)
+test "niri client: captures and input over live sockets" {
+    provide { std.sys.Host, bwl.ScmSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("niri")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (wayland, niri) = (std.path.join(dir.path(), "w"), std.path.join(dir.path(), "n"))
+        let display = std.sys.Unix.listen(wayland, 1)?
+        defer std.sys.Net.close_quiet(move display)
+        let requests = std.sys.Unix.listen(niri, 4)?
+        defer std.sys.Net.close_quiet(move requests)
+        let small = OUTPUTS_LINE.replace("\"width\":1920,\"height\":1080", "\"width\":2,\"height\":1")
+        let (taken, log, asked) = scope {
+            let serving = fork { watch_fake_niri(display, 8) }
+            // DP-4 is looked up once, and DP-9 again because it was not among them.
+            let answering = fork { serve_lines(requests, ["$small\n", "$WORKSPACES_LINE\n", "$small\n", "$WORKSPACES_LINE\n"])? }
+            let taken = try use_fake_niri(niri, wayland)
+            (taken, serving.join_ok(), answering.join()?)
+        }
+        let frame = NiriCapture { output: "DP-4", width: 2, height: 1, rgba: [30, 20, 10, 255, 70, 60, 50, 255] }
+        assert taken == .Ok([frame.clone(), NiriCapture { damage: [Rect { x: 1, y: 0, width: 1, height: 1 }], ..frame.clone() }])
+        assert asked == ["\"Outputs\"", "\"Workspaces\"", "\"Outputs\"", "\"Workspaces\""]
+        let shot = ["capture 0", "buffer 0 4x2 16 1", "buffer gone", "frame gone"]
+        let expected: Vec<str> = [
+            "bind wl_shm 1", "bind wl_seat 1", "bind wl_output 4", "bind wl_output 4", "bind zwlr_screencopy_manager_v1 3",
+            "bind zwlr_virtual_pointer_manager_v1 2", "bind zwp_virtual_keyboard_manager_v1 1", "keyboard", "keymap 1 true", "pool 4096",
+        ]
+        for _ in 0..3 { for told in shot { expected.push(told.clone()) } }
+        for told in [
+            "pointer on 4", "to 24/32 4/16", ".", "button 272 1", ".", "button 272 0", ".", "button 272 1", ".", "button 272 0", ".",
+            "to 0/32 0/16", ".", "source 0", "axis 0 45.0", "axis 1 -1.5", ".",
+            "mods 1", "key 30 1", "key 30 0", "mods 0", "key 2 1", "key 2 0", "mods 0",
+            "key 29 1", "mods 4", "key 46 1", "key 46 0", "key 29 0", "mods 0",
+            "to 0/32 0/16", ".", "button 273 1", ".", "to 16/32 8/16", ".", "button 273 0", ".", "pointer on 5",
+        ] { expected.push(told.clone()) }
+        assert log == expected
+    }
+}
+
+@timeout(ms: 20000)
+test "niri client: a compositor without what is needed is refused by name" {
+    provide { std.sys.Host, bwl.ScmSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("niri")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let wayland = std.path.join(dir.path(), "w")
+        let display = std.sys.Unix.listen(wayland, 1)?
+        defer std.sys.Net.close_quiet(move display)
+        scope {
+            let serving = fork { watch_fake_niri(display, 7) }
+            match move (try NiriLink.open(.Some("/n"), .Some(wayland))) {
+                .Ok(link) => {
+                    close_niri_link(move link)
+                    assert false
+                }
+                .Err(e) => assert e == .MissingGlobal { interface: "zwp_virtual_keyboard_manager_v1" }
+            }
+            let _ = serving.join_ok()
+        }
+        match move (try NiriLink.open(.Some("/n"), .Some("${dir.path()}/none"))) {
+            .Ok(link) => {
+                close_niri_link(move link)
+                assert false
+            }
+            .Err(e) => assert e is .Io { .. }
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "niri client: requests go to niri one a connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("niri")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "n")
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let handled = "{\"Ok\":\"Handled\"}\n"
+        let asked = scope {
+            let answering = fork { serve_lines(listener, ["$WINDOWS_LINE\n", "$WORKSPACES_LINE\n", handled.clone(), handled.clone(), "{\"Err\":\"no\"}\n", ""])? }
+            let listed = try fetch_niri_windows(path)
+            let by_id = try take_niri_action(path, focus_window_action(947))
+            let by_name = try take_niri_action(path, focus_output_action("DP-\"4"))
+            let refused = try take_niri_action(path, focus_window_action(1))
+            let silent = try ask_niri(path, "\"Outputs\"")
+            let asked = answering.join()?
+            assert listed == (try windows_of(WINDOWS_LINE, WORKSPACES_LINE)) && by_id.is_ok() && by_name.is_ok()
+            assert refused is .Err(.Protocol { .. }) && silent is .Err(.Io { .. })
+            asked
+        }
+        assert asked == [
+            "\"Windows\"", "\"Workspaces\"", r#"{"Action":{"FocusWindow":{"id":947}}}"#,
+            r#"{"Action":{"FocusMonitor":{"output":"DP-\"4"}}}"#, r#"{"Action":{"FocusWindow":{"id":1}}}"#, "\"Outputs\"",
+        ]
+    }
+}
+
+test "niri client: sockets come from the environment, and a missing variable is named" {
+    let env = std.sys.EnvMap.from([("NIRI_SOCKET", "/n"), ("WAYLAND_DISPLAY", "")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert given_or_env(.Some("/other"), "NIRI_SOCKET")? == "/other" && given_or_env(.None, "NIRI_SOCKET")? == "/n"
+        for name in ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"] {
+            assert (try given_or_env(.None, name)) == .Err(.MissingEnv { var: name.clone() })
+        }
+    }
+}

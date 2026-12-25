@@ -1,0 +1,241 @@
+/// Tests of the desktop over a scripted niri session.
+namespace skybleed
+
+/// A session that answers from a script, and what was asked of it. `DP-4` shows window 947 and has the focus.
+priv struct NiriScript {
+    outputs: Vec<NiriOutputInfo> = [
+        NiriOutputInfo { name: "DP-4", logical_x: 0, logical_y: 0, logical_width: 100, logical_height: 100, scale: 2.0, focused: true },
+        NiriOutputInfo { name: "HDMI-A-2", logical_x: -100, logical_y: 0, logical_width: 100, logical_height: 100, scale: 1.0 },
+    ]
+    windows: Vec<NiriWindowInfo> = [
+        NiriWindowInfo {
+            id: 947, app_id: "chrome", title: "Flights", workspace_id: .Some(4), output: .Some("DP-4"), width: 90, height: 80, focused: true,
+        },
+        NiriWindowInfo { id: 12, app_id: "foot", title: "~", workspace_id: .Some(3), output: .Some("HDMI-A-2"), width: 90, height: 80 },
+        NiriWindowInfo { id: 13, app_id: "gone", title: "", width: 90, height: 80 },
+    ]
+    /// Served in order. The last one stays.
+    frames: Vec<NiriCapture>
+    calls: Vec<str> = []
+}
+
+priv service NiriSpy {
+    /// The captures, focus changes and input since the last time, in order.
+    fn take_niri_calls() -> Vec<str>
+}
+
+priv layer ScriptedNiri(move start: NiriScript): NiriTransport, NiriSpy {
+    let held: std.sync.Shared<std.sync.Mutex<NiriScript>> = std.sync.Shared.new_mutex(start)
+
+    fn list_outputs() -> Vec<NiriOutputInfo> { held.with_mutex(|mut s: NiriScript| -> Vec<NiriOutputInfo> { s.outputs.clone() }) }
+    fn list_windows() -> Vec<NiriWindowInfo> { held.with_mutex(|mut s: NiriScript| -> Vec<NiriWindowInfo> { s.windows.clone() }) }
+    fn focus_window(window_id: u64) {
+        held.with_mutex(|mut s: NiriScript| -> () {
+            s.calls.push("focus $window_id")
+            for w in mut s.windows { w.focused = w.id == window_id }
+        })
+    }
+    fn focus_output(output_name: str) {
+        held.with_mutex(|mut s: NiriScript| -> () {
+            s.calls.push("focus $output_name")
+            for o in mut s.outputs { o.focused = o.name == output_name }
+        })
+    }
+    fn capture_output(output_name: str, with_damage: bool) -> NiriCapture {
+        held.with_mutex(|mut s: NiriScript| -> NiriCapture {
+            s.calls.push("capture $output_name $with_damage")
+            let frame = s.frames[0].clone()
+            if s.frames.len() > 1 { s.frames.try_remove(0) }
+            frame
+        })
+    }
+    fn send_events(output_name: str, frame_width: u32, frame_height: u32, events: Vec<DesktopEvent>) {
+        held.with_mutex(|mut s: NiriScript| -> () {
+            s.calls.push("send $output_name ${frame_width}x$frame_height ${std.json.encode(events)}")
+        })
+    }
+    fn take_niri_calls() -> Vec<str> { held.with_mutex(|mut s: NiriScript| -> Vec<str> { std.mem.take(mut s.calls) }) }
+}
+
+/// A picture of 100x100 pixels in which those at `pixels` differ from the plain one.
+priv fn shown(pixels: [(u64, u64)]) -> NiriCapture {
+    let rgba = Vec.filled<u8>(40_000, 20)
+    for (x, y) in pixels { rgba[(y * 100 + x) * 4 + 1] = 250 }
+    NiriCapture { output: "DP-4", width: 100, height: 100, rgba }
+}
+
+priv fn dp4() -> TargetId { TargetId { value: "output:DP-4" } }
+priv fn chrome() -> TargetId { TargetId { value: "niri:947" } }
+
+priv fn sent(events: Vec<DesktopEvent>) -> str { "send DP-4 100x100 ${std.json.encode(events)}" }
+
+test "desktop niri: outputs and windows conform to the contract of Desktop" {
+    for target in [dp4(), chrome(), TargetId { value: "output:HDMI-A-2" }, TargetId { value: "niri:12" }] {
+        provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri } {
+            verify_desktop_conformance(target)?
+            assert Desktop.caps() == DesktopCaps {
+                freshness: .Checked, capture: .OutputCrop, damage: .Polling, seat: .SharedPhysical, popups: .Margin { px: 0 },
+                max_concurrent_targets: 1,
+            }
+        }
+    }
+}
+
+test "desktop niri: outputs come before windows, and names that are neither are not found" {
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri } {
+        let listed = Desktop.targets()?
+        assert [t.id.value.clone() for t in listed] == ["output:DP-4", "output:HDMI-A-2", "niri:947", "niri:12", "niri:13"]
+        assert listed[0] == TargetInfo { id: dp4(), app_id: "output", title: "DP-4", width: 100, height: 100, focused: true }
+        assert listed[2] == TargetInfo { id: chrome(), app_id: "chrome", title: "Flights", width: 90, height: 80, focused: true }
+        assert Desktop.handoff(chrome(), "log in")?
+        // Window 13 is on no output.
+        for name in ["output:DP-5", "output:", "niri:1", "niri:0947", "947", "DP-4", "", "niri:13"] {
+            let target = TargetId { value: name.clone() }
+            assert (try Desktop.capture(target, true)) is .Err(.NotFound { .. })
+            assert (try Desktop.handoff(target, "")) is .Err(.NotFound { .. })
+        }
+        assert NiriSpy.take_niri_calls().is_empty()
+    }
+}
+
+test "desktop niri: only a target without the focus is brought up" {
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri } {
+        Desktop.capture(chrome(), true)?
+        Desktop.capture(dp4(), true)?
+        assert NiriSpy.take_niri_calls() == ["capture DP-4 false", "capture DP-4 false"]
+        Desktop.capture(TargetId { value: "niri:12" }, true)?
+        let basis = Desktop.capture(TargetId { value: "niri:12" }, true)?.token
+        Desktop.capture(TargetId { value: "output:HDMI-A-2" }, true)?
+        assert NiriSpy.take_niri_calls()
+            == ["focus 12", "capture HDMI-A-2 false", "capture HDMI-A-2 false", "focus HDMI-A-2", "capture HDMI-A-2 false"]
+        // Input goes to what has the focus, so it is taken back first. Settling only looks.
+        Desktop.capture(chrome(), true)?
+        NiriSpy.take_niri_calls()
+        Desktop.settle(TargetId { value: "niri:12" }, basis, 0, 0, [])?
+        Desktop.act(TargetId { value: "niri:12" }, basis, [.Key { key: "a" }], .None)?
+        assert NiriSpy.take_niri_calls()
+            == ["capture HDMI-A-2 false", "focus 12", r#"send HDMI-A-2 100x100 [{"Key":{"key":"a","mods":[]}}]"#]
+    }
+}
+
+test "desktop niri: tokens of other targets and broken ones are InvalidToken, and nothing is sent" {
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri } {
+        for bad in ["", "niri", "niri:947", "niri:947:", "niri:947:x", "niri:12:1", "niri:output:DP-4:1", "argos:947:1", "niri:947:1:1"] {
+            assert (try Desktop.act(chrome(), tok(bad), press(), .None)) is .Err(.InvalidToken { .. })
+            assert (try Desktop.settle(chrome(), tok(bad), 1, 2, [])) is .Err(.InvalidToken { .. })
+        }
+        assert (try Desktop.act(dp4(), tok("niri:947:1"), press(), .None)) is .Err(.InvalidToken { .. })
+        // Nor is input that no key or button gives.
+        let basis = Desktop.capture(chrome(), true)?.token
+        NiriSpy.take_niri_calls()
+        assert (try Desktop.act(chrome(), basis, [.Move { x: 1.0, y: 1.0 }, .Type { text: "zażółć" }], .None)) is .Err(.Unsupported { .. })
+        assert NiriSpy.take_niri_calls().is_empty()
+    }
+}
+
+/// What [[press]] under `guard` comes to when `after` shows by then, and whether it was sent.
+priv fn pressed_on(guard: InputGuard, after: NiriCapture) -> (InputOutcome, bool) needs { std.sys.Clock } fails { DesktopError } {
+    provide { ScriptedNiri(NiriScript { frames: [shown([]), after.clone()] }), DesktopNiri } {
+        let basis = Desktop.capture(chrome(), true)?.token
+        assert basis == tok("niri:947:1")
+        NiriSpy.take_niri_calls()
+        let outcome = Desktop.act(chrome(), basis, press(), guard)?
+        let calls = NiriSpy.take_niri_calls()
+        let was_sent = calls == ["capture DP-4 false", sent(press())]
+        assert was_sent || calls == ["capture DP-4 false"]
+        (outcome, was_sent)
+    }
+}
+
+test "desktop niri: noise off the target lets input through, and a change at it does not" {
+    provide { std.sys.Clock.Test } {
+        let applied = InputOutcome.Applied { applied: 2, proof: .Checked { gap_us: 0 }, now: tok("niri:947:2") }
+        // The margin around the button at (60, 60) to (80, 70) begins at (44, 44) and ends before (96, 86).
+        for at in [(1u64, 1u64), (43, 60), (96, 60), (60, 43), (60, 86)] {
+            assert pressed_on(button_guard([]), shown([at]))? == (applied.clone(), true)
+        }
+        for at in [(70u64, 65u64), (44, 60), (95, 60), (60, 44), (60, 85)] {
+            let changed: Vec<Rect> = [Rect { x: at.0.to_i32(), y: at.1.to_i32(), width: 1, height: 1 }]
+            assert pressed_on(button_guard([]), shown([at]))? == (.Stale { applied: 0, changed, now: tok("niri:947:2") }, false)
+            assert pressed_on(button_guard([Rect { x: 40, y: 40, width: 60, height: 60 }]), shown([at]))? == (applied.clone(), true)
+        }
+        // Up to 2% may change elsewhere, which is 200 pixels.
+        let many: Vec<(u64, u64)> = [(i % 40, i / 40) for i in 0u64..200]
+        assert pressed_on(button_guard([]), shown(many))? == (applied.clone(), true)
+        many.push((0, 9))
+        assert pressed_on(button_guard([]), shown(many))?
+            == (.Stale { applied: 0, changed: [Rect { x: 0, y: 0, width: 40, height: 10 }], now: tok("niri:947:2") }, false)
+    }
+}
+
+test "desktop niri: a whole target must stand still, and nothing is checked without a guard" {
+    provide { std.sys.Clock.Test } {
+        assert pressed_on(.WholeTarget, shown([]))? == (.Applied { applied: 2, proof: .Checked { gap_us: 0 }, now: tok("niri:947:2") }, true)
+        let changed: Vec<Rect> = [Rect { x: 1, y: 2, width: 1, height: 1 }]
+        assert pressed_on(.WholeTarget, shown([(1, 2)]))? == (.Stale { applied: 0, changed, now: tok("niri:947:2") }, false)
+        // Another size tells nothing about what changed.
+        let wide = NiriCapture { width: 200, height: 50, ..shown([]) }
+        assert pressed_on(button_guard([]), wide)?.0
+            == .Stale { applied: 0, changed: [Rect { x: 0, y: 0, width: 200, height: 50 }], now: tok("niri:947:2") }
+    }
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([]), shown([(70, 65)])] }), DesktopNiri } {
+        let basis = Desktop.capture(dp4(), true)?.token
+        let drag: Vec<DesktopEvent> = [.Drag { x1: 1.0, y1: 2.0, x2: 3.0, y2: 4.0, steps: 5 }]
+        assert Desktop.act(dp4(), basis, drag, .None)? == .Applied { applied: 1, proof: .Unchecked, now: basis }
+        assert NiriSpy.take_niri_calls() == ["capture DP-4 false", sent(drag)]
+    }
+}
+
+test "desktop niri: a frame that is no longer known proves nothing" {
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri } {
+        let first = Desktop.capture(chrome(), true)?.token
+        for _ in 0..3 { Desktop.capture(chrome(), true)? }
+        assert Desktop.act(chrome(), first, press(), .WholeTarget)? is .Applied { .. }
+        // That look was the fifth, and only 4 are kept.
+        let whole: Vec<Rect> = [Rect { x: 0, y: 0, width: 100, height: 100 }]
+        assert Desktop.act(chrome(), first, press(), .WholeTarget)? == .Stale { applied: 0, changed: whole.clone(), now: tok("niri:947:6") }
+        assert Desktop.settle(chrome(), first, 0, 0, [])?
+            == Settled { quiet: true, token: tok("niri:947:7"), changed_rects: whole, damage_overflow: true }
+        // Without a guard, the size of the output is all that is needed.
+        NiriSpy.take_niri_calls()
+        assert Desktop.act(chrome(), first, press(), .None)? == .Applied { applied: 2, proof: .Unchecked, now: tok("niri:947:8") }
+        assert NiriSpy.take_niri_calls() == ["capture DP-4 false", sent(press())]
+    }
+}
+
+test "desktop niri: settle waits until nothing but what is ignored moves" {
+    let caret = Rect { x: 10, y: 10, width: 2, height: 2 }
+    let frames: Vec<NiriCapture> = [shown([]), shown([(50, 50)]), shown([(50, 50), (60, 70)]), shown([(50, 50), (60, 70), (11, 11)])]
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames }), DesktopNiri } {
+        let since = Desktop.capture(chrome(), true)?.token
+        NiriSpy.take_niri_calls()
+        assert Desktop.settle(chrome(), since, 100, 2000, [caret])? == Settled {
+            quiet: true, token: tok("niri:947:160000"), changed_rects: [Rect { x: 50, y: 50, width: 11, height: 21 }], ignored_updates: 1,
+        }
+        // It moved until 40 ms, and stood still at 80, 120 and 160 ms.
+        assert NiriSpy.take_niri_calls().len() == 5
+    }
+    // What never stands still ends with the time, and so does a wait that is longer than that.
+    let restless = [shown([(i, 0)]) for i in 0u64..20]
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: restless }), DesktopNiri } {
+        let since = Desktop.capture(chrome(), true)?.token
+        assert !Desktop.settle(chrome(), since, 100, 90, [])?.quiet
+        assert std.sys.Clock.now() == 90_000_000
+        assert !Desktop.settle(chrome(), since, 100, 500, [])?.quiet
+    }
+}
+
+test "desktop niri: a token of another process does not name a frame of this one" {
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri } {
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000_000 })
+        assert Desktop.capture(chrome(), true)?.token == tok("niri:947:5000000")
+        assert Desktop.capture(chrome(), true)?.token == tok("niri:947:5000001")
+        assert Desktop.act(chrome(), tok("niri:947:1"), press(), button_guard([]))? is .Stale { applied: 0, .. }
+    }
+}
+
+test "desktop niri: failures are told apart" {
+    assert niri_failed(.MissingEnv { var: "NIRI_SOCKET" }) == .Io { detail: "NIRI_SOCKET is not set" }
+    assert niri_failed(.Io { detail: "m" }) is .Io { .. } && niri_failed(.Protocol { detail: "m" }) is .Protocol { .. }
+    assert niri_failed(.MissingGlobal { interface: "wl_shm" }) is .Unsupported { .. } && niri_failed(.NotFound { detail: "m" }) is .NotFound { .. }
+}

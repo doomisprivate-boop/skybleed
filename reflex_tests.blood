@@ -135,6 +135,76 @@ test "desktop_run: every action becomes its events" {
     }
 }
 
+/// The answer `name`: a box at the right end of the frame. On a frame of 32x16 pixels that is (24, 0) to (32, 8).
+priv fn corner(name: str, confidence: f64) -> NamedAnswer {
+    let rect = NormBox { left: 0.75, top: 0.0, right: 1.0, bottom: 0.5 }
+    NamedAnswer { name: name.clone(), answer: .Box { rect: .Some(rect), found: 0.99, confidence } }
+}
+
+priv const CORNER: Rect = Rect { x: 24, y: 0, width: 8, height: 8 }
+
+test "desktop_run: a drag finds both its ends in one decision and guards both" {
+    let steps: Vec<ReflexStep> = [press_key("a"), drag_from("The box.", "The bin."), press_key("b")]
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100, 150])), ScriptedModel([[found(1, 0.9), corner("to_1", 0.9)]])
+    } {
+        let result = desktop_run(run_of(steps))?
+        assert result.status is .Done && (result.decider_calls, result.events_applied) == (1, 3)
+        assert result.steps[1].summary == "left drag on The box. to The bin."
+        assert ModelSpy.asked()[0].questions == [
+            NamedQuestion { name: "target_1", question: .Box { instructions: "The box." } },
+            NamedQuestion { name: "to_1", question: .Box { instructions: "The bin." } },
+        ]
+        assert calls_of("act")[1] == act_call(
+            "f1", [.Drag { x1: 16.0, y1: 8.0, x2: 28.0, y2: 4.0 }], .Region { rects: [MIDDLE, CORNER] },
+        )
+    }
+    // Only the end is unsure, so only that is looked for again.
+    for (better, status) in [(0.9f64, RunStopStatus.Done), (0.6, .LowConfidence)] {
+        let replies: Vec<Vec<NamedAnswer>> = [[found(0, 0.9), corner("to_0", 0.55)], [corner("to_0", better)]]
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50])), ScriptedModel(replies) } {
+            assert desktop_run(run_of([drag_from("A.", "B.")]))?.status == status
+            assert asked_names(ModelSpy.asked()[1]) == "to_0" && calls_of("act").is_empty() == (status is .LowConfidence)
+        }
+    }
+    let gone = NamedAnswer { name: "to_0", ..absent(0) }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50])), ScriptedModel([[found(0, 0.9), gone]]) } {
+        let result = desktop_run(run_of([drag_from("A.", "B.")]))?
+        assert result.status is .TargetNotFound && result.reason.contains("B.") && calls_of("act").is_empty()
+    }
+}
+
+test "desktop_run: a drag between points needs no model, and one of its ends may be a point" {
+    let to_point = Action.Drag { to_x: .Some(20.0), to_y: .Some(9.0), button: "right", steps: 3 }
+    let (from, to) = (Rect { x: 2, y: -4, width: 16, height: 16 }, Rect { x: 12, y: 1, width: 16, height: 16 })
+    let points = ReflexStep { action: to_point.clone(), at: now_at(10.0, 4.0) }
+    let stale: ActFault = .Stale { applied: 0, changed: [], next_token: tok("n") }
+    // A point without a token is one of the latest frame, so another look is no other point.
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(ReplayScenario { act_faults: [stale], ..scene([0, 1, 200]) }), ScriptedModel([])
+    } {
+        assert desktop_run(run_of([points]))?.status is .Done
+        let events: Vec<DesktopEvent> = [.Drag { x1: 10.0, y1: 4.0, x2: 20.0, y2: 9.0, button: "right", steps: 3 }]
+        assert calls_of("act") == [act_call(b, events, .Region { rects: [from, to] }) for b in ["f0", "f1"]]
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([[found(0, 0.9)]]) } {
+        assert desktop_run(run_of([ReflexStep { action: to_point, ..click_on("A.") }]))?.status is .Done
+        assert asked_names(ModelSpy.asked()[0]) == "target_0" && calls_of("act")[0].contains("[{\"Drag\":{\"x1\":16.0,\"y1\":8.0,\"x2\":20.0")
+    }
+    let onto = ReflexStep { at: now_at(10.0, 4.0), ..drag_from("", "B.") }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([[corner("to_0", 0.9)]]) } {
+        assert desktop_run(run_of([onto]))?.status is .Done
+        assert calls_of("act") == [act_call("f0", [.Drag { x1: 10.0, y1: 4.0, x2: 28.0, y2: 4.0 }], .Region { rects: [from, CORNER] })]
+    }
+}
+
+test "desktop_run: a scroll at nothing goes to the middle, without a model or a guard" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([]) } {
+        assert desktop_run(run_of([scroll_by(0.0, 5.0)]))?.status is .Done
+        assert calls_of("act") == [act_call("f0", [.Scroll { x: 16.0, y: 8.0, dx: 0.0, dy: 5.0 }], .None)]
+    }
+}
+
 test "burst_end: a check ends a burst, and repeated and direct steps go alone" {
     let plain = click_on("A.")
     let checked = ReflexStep { expect: .Some("x"), ..plain.clone() }
@@ -149,6 +219,8 @@ test "burst_end: a check ends a burst, and repeated and direct steps go alone" {
         ([direct.clone(), plain.clone()], 0, 1),
     ]
     for (steps, start, end) in cases { assert burst_end(steps, start, steps.len()) == end }
+    assert burst_end([plain.clone(), drag_from("A.", "B."), plain.clone()], 0, 3) == 1
+    assert burst_end([drag_from("A.", "B."), plain.clone()], 0, 2) == 1
     let many = [plain.clone() for _ in 0..9]
     assert burst_end(many, 0, 9) == 8 && burst_end(many, 0, 5) == 5
     // Only referents count for the limit of 8.
@@ -421,7 +493,10 @@ test "desktop_run: steps that nobody could take are refused before anything happ
     let wrong: Vec<Vec<ReflexStep>> = [
         [],
         [click_on("")],
-        [ReflexStep { action: .Scroll { dy: 1.0 } }],
+        [ReflexStep { action: .Drag { to_referent: "B." } }],
+        [drag_from("A.", "")],
+        [ReflexStep { action: .Drag { to_x: .Some(1.0) }, ..click_on("A.") }],
+        [ReflexStep { action: .Drag { to_x: .Some(1.0), to_y: .Some(-1.0) }, ..click_on("A.") }],
         [ReflexStep { action: .Scroll {}, ..click_on("A.") }],
         [ReflexStep { action: .Scroll { dy: std.f64.INFINITY }, ..click_on("A.") }],
         [type_into("A.", "")],
@@ -471,6 +546,195 @@ test "desktop_run: the journal tells all of it, and reads back" {
             assert run_id == result.run_id && status is .Done && stopped_at_step is .None && input_committed is .All && events_applied == 2
         }
     }
+}
+
+/// What the model makes of a frame in a sprint. Its target is the middle, as in [[found]].
+priv fn judged(goal_done: f64, action: str, confidence: f64, text: Option<str>) -> Vec<NamedAnswer> {
+    [
+        noul("goal_done", goal_done),
+        NamedAnswer { name: "next_action", answer: .Choice { choice: action.clone(), confidence: 0.9, probs: [] } },
+        NamedAnswer { name: "next_target", answer: found(0, confidence).answer.clone() },
+        NamedAnswer { name: "type_text", answer: .Text { text: text.clone(), found: 0.9 } },
+    ]
+}
+
+priv fn goal_of(goal: str) -> DesktopDoRequest { DesktopDoRequest { target: editor(), goal: goal.clone() } }
+
+priv fn asked_models() -> Vec<str> needs { ModelSpy } { [a.model.slug() for a in ModelSpy.asked()] }
+
+test "desktop_do: takes one step after another until the goal is achieved" {
+    let replies: Vec<Vec<NamedAnswer>> = [
+        judged(0.05, "click", 0.91, .None), judged(0.1, "type_into", 0.88, .Some("Warsaw")), judged(0.2, "press_enter", 0.0, .None),
+        judged(0.93, "stuck", 0.0, .None),
+    ]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100, 150])), ScriptedModel(replies) } {
+        let ignore: Vec<Rect> = [Rect { x: 0, y: 0, width: 1, height: 1 }]
+        let result = desktop_do(DesktopDoRequest { journal_path: .Some("/j"), ignore_rects: ignore.clone(), ..goal_of("Fly from Warsaw") })?
+        assert result.status is .Done && result.stopped_at is .None && result.input_committed is .All
+        assert (result.completed_steps, result.total_steps, result.events_applied, result.decider_calls) == (3, 3, 4, 4)
+        assert [s.summary.clone() for s in result.steps]
+            == ["click (16, 8) conf=0.91", "type_into 'Warsaw' (16, 8) conf=0.88", "press_enter"]
+        assert [(s.index, s.step_id.clone(), s.events_applied, s.postcond_prob) for s in result.steps]
+            == [(0, "do-0", 1, Option<f64>.Some(0.05)), (1, "do-1", 2, .Some(0.1)), (2, "do-2", 1, .Some(0.2))]
+        let guard = InputGuard.Region { rects: [MIDDLE], ignore }
+        assert calls_of("act") == [
+            act_call("f0", [middle_click()], guard), act_call("f1", [middle_click(), .Type { text: "Warsaw" }], guard),
+            act_call("f2", [.Key { key: "Return" }], .None),
+        ]
+        assert calls_of("capture").len() == 4 && calls_of("settle")[0].contains(" 250 3000 ")
+
+        let asked = ModelSpy.asked()
+        assert asked_names(asked[0]) == "goal_done next_action next_target type_text" && asked[0].images.len() == 1
+        assert asked[0].state == "A 32x16 application window. Goal: Fly from Warsaw. No step is completed yet."
+        assert asked[3].state.contains("Completed steps so far: 1) click (16, 8); 2) type_into 'Warsaw' (16, 8); 3) press_enter.")
+        for q in asked[0].questions.slice(0, 3) { assert "$q".contains("Fly from Warsaw") }
+        let records = read_journal("/j")?
+        assert records[1].event is .FrameCaptured { step_index: 0, .. } && records[records.len() - 1].event is .RunStopped { status: .Done, .. }
+        assert records[2].event is .DecisionMade { postcond_prob: .Some(p), .. } && p == 0.05
+    }
+}
+
+test "desktop_do: every action becomes its input" {
+    let aimed = InputGuard.Region { rects: [MIDDLE] }
+    let cases: Vec<(str, Option<str>, Vec<DesktopEvent>, InputGuard)> = [
+        ("double_click", .None, [.Click { x: 16.0, y: 8.0, clicks: 2 }], aimed.clone()),
+        ("type_into", .None, [middle_click()], aimed.clone()),
+        ("type_into", .Some(" "), [middle_click()], aimed),
+        ("scroll_down", .Some("x"), [.Scroll { x: 16.0, y: 8.0, dx: 0.0, dy: 45.0 }], .None),
+        ("scroll_up", .None, [.Scroll { x: 16.0, y: 8.0, dx: 0.0, dy: -45.0 }], .None),
+    ]
+    for (action, text, events, guard) in cases {
+        // What needs no target does not care that there is none.
+        let replies: Vec<Vec<NamedAnswer>> = [judged(0.0, action, if guard is .None { 0.0 } else { 0.9 }, text), judged(0.9, "done", 0.0, .None)]
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel(replies) } {
+            let result = desktop_do(goal_of("g"))?
+            assert result.status is .Done && result.decider_calls == 2 && calls_of("act") == [act_call("f0", events, guard)]
+        }
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([judged(0.0, "fly", 0.9, .None)]) } {
+        assert (try desktop_do(goal_of("g"))) is .Err(.Decider { err: .Decode { .. } })
+        assert (try desktop_do(goal_of(" "))) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "desktop_do: what the default model is unsure of goes to the stronger one once" {
+    let sure: Vec<NamedAnswer> = judged(0.95, "click", 0.9, .None)
+    let absent_target: Vec<NamedAnswer> = judged(0.0, "click", 0.9, .None)
+    absent_target[2] = NamedAnswer { name: "next_target", ..absent(0) }
+    let cases: Vec<(ModelTier, Vec<NamedAnswer>, bool)> = [
+        (.Local, judged(0.40, "press_enter", 0.0, .None), true),
+        (.Local, judged(0.84, "press_enter", 0.0, .None), true),
+        (.Local, judged(0.39, "done", 0.0, .None), true),
+        (.Small, judged(0.39, "done", 0.0, .None), false),
+        (.Local, judged(0.0, "click", 0.64, .None), true),
+        (.Local, judged(0.0, "type_into", 0.64, .Some("x")), true),
+        (.Local, absent_target, true),
+        (.Local, judged(0.0, "scroll_down", 0.0, .None), false),
+        (.Local, judged(0.0, "stuck", 0.0, .None), false),
+        (.Local, judged(0.85, "click", 0.0, .None), true),
+        (.Local, judged(0.85, "press_enter", 0.0, .None), false),
+    ]
+    for (default_model, first, escalates) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([first.clone(), sure.clone()]) } {
+            let result = desktop_do(DesktopDoRequest { default_model, ..goal_of("g") })?
+            assert (asked_models().contains("d1.3-ultra") && calls_of("act").is_empty()) == escalates
+            if escalates { assert result.status is .Done && ModelSpy.asked()[0].images == ModelSpy.asked()[1].images }
+        }
+    }
+    // The stronger one has the last word, and none is asked where there is none.
+    let unsure: Vec<NamedAnswer> = judged(0.0, "click", 0.5, .None)
+    let ends: Vec<(Option<ModelTier>, u32)> = [(.Some(.Ultra), 2), (.Some(.Local), 1), (.None, 1)]
+    for (escalate_model, calls) in ends {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([unsure.clone(), unsure.clone()]) } {
+            let result = desktop_do(DesktopDoRequest { default_model: .Local, escalate_model, ..goal_of("g") })?
+            assert result.status is .LowConfidence && result.decider_calls == calls && calls_of("act").is_empty()
+        }
+    }
+}
+
+test "desktop_do: ends where nothing more can be done" {
+    let absent_target: Vec<NamedAnswer> = judged(0.0, "click", 0.9, .None)
+    absent_target[2] = NamedAnswer { name: "next_target", ..absent(0) }
+    let cases: Vec<(Vec<NamedAnswer>, RunStopStatus)> = [
+        (judged(0.0, "stuck", 0.9, .None), .TargetNotFound),
+        (absent_target, .TargetNotFound),
+        (judged(0.0, "click", 0.6, .None), .LowConfidence),
+        (judged(0.69, "done", 0.9, .None), .LowConfidence),
+        (judged(0.70, "done", 0.9, .None), .Done),
+        (judged(0.85, "click", 0.9, .None), .Done),
+    ]
+    for (reply, status) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([reply.clone()]) } {
+            let result = desktop_do(DesktopDoRequest { escalate_model: .None, ..goal_of("g") })?
+            assert result.status == status && result.events_applied == 0 && result.input_committed is .None
+            assert (result.completed_steps, result.total_steps) == (0, 0) && result.last_frame_png_base64.is_some() == (status != .Done)
+        }
+    }
+    // Nothing changes.
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([judged(0.0, "click", 0.9, .None)]) } {
+        let result = desktop_do(goal_of("g"))?
+        assert result.status is .NoEffect && result.stopped_at == .Some(0) && result.input_committed is .All
+        assert (result.completed_steps, result.total_steps, result.steps.len()) == (0, 1, 1)
+    }
+    // The same key turns the same thing on and off.
+    let enter: Vec<NamedAnswer> = judged(0.0, "press_enter", 0.0, .None)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 0, 50])), ScriptedModel([enter.clone(), enter.clone(), enter.clone()])
+    } {
+        let result = desktop_do(goal_of("g"))?
+        assert result.status is .LoopDetected && (result.completed_steps, result.stopped_at) == (2, .Some(2))
+    }
+}
+
+test "desktop_do: the budget ends it, but the last step may still achieve the goal" {
+    let enter: Vec<NamedAnswer> = judged(0.0, "press_enter", 0.0, .None)
+    for (after, status) in [(0.9f64, RunStopStatus.Done), (0.1, .BudgetExhausted)] {
+        let replies: Vec<Vec<NamedAnswer>> = [enter.clone(), judged(after, "press_enter", 0.0, .None)]
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100])), ScriptedModel(replies) } {
+            let result = desktop_do(DesktopDoRequest { budget: ReflexBudget { max_steps: 1 }, ..goal_of("g") })?
+            assert result.status == status && (result.completed_steps, result.events_applied) == (1, 1)
+        }
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100])), ScriptedModel([enter.clone(), enter.clone()]) } {
+        let result = desktop_do(DesktopDoRequest { budget: ReflexBudget { max_decider_calls: 1 }, ..goal_of("g") })?
+        assert result.status is .BudgetExhausted && result.decider_calls == 1 && result.completed_steps == 1
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50])), ScriptedModel([enter]) } {
+        std.sys.Clock.TestControl.set_step(std.time.Duration { ns: 1_000_000_000 })
+        let result = desktop_do(DesktopDoRequest { budget: ReflexBudget { max_wall_ms: 1000 }, ..goal_of("g") })?
+        assert result.status is .BudgetExhausted && calls_of("act").is_empty()
+    }
+}
+
+test "desktop_do: a target that changed first is judged again, and one that is gone or locked ends it" {
+    let click: Vec<NamedAnswer> = judged(0.0, "click", 0.9, .None)
+    let typing: Vec<NamedAnswer> = judged(0.0, "type_into", 0.9, .Some("a"))
+    let stale: ActFault = .Stale { applied: 0, changed: [], next_token: tok("n") }
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(ReplayScenario { act_faults: [stale.clone(), stale.clone()], ..scene([0, 1, 2, 200]) })
+        ScriptedModel([click.clone(), click.clone(), click.clone(), judged(0.9, "done", 0.0, .None)])
+    } {
+        let result = desktop_do(goal_of("g"))?
+        assert result.status is .Done && (result.completed_steps, result.decider_calls) == (1, 4) && calls_of("act")[2].contains("@f2 ")
+    }
+    let cases: Vec<(ActFault, u32, RunStopStatus, u64)> = [
+        (stale.clone(), 0, .StaleExhausted, 0),
+        (.Stale { applied: 1, changed: [], next_token: tok("n") }, 2, .StaleExhausted, 1),
+        (.TargetLost { applied: 0, why: "it closed" }, 2, .TargetLost, 0),
+        (.Locked { applied: 0, reason: "a viewer has it" }, 2, .Locked, 0),
+    ]
+    for (fault, max_stale_retries, status, applied) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(ReplayScenario { act_faults: [fault.clone()], ..scene([0, 1]) }), ScriptedModel([typing.clone()]) } {
+            let result = desktop_do(DesktopDoRequest { budget: ReflexBudget { max_stale_retries }, ..goal_of("g") })?
+            assert result.status == status && result.events_applied == applied && calls_of("act").len() == 1 && result.completed_steps == 0
+            assert result.steps.len() == applied
+        }
+    }
+}
+
+test "told_steps: tells the last six" {
+    assert told_steps(["s$i" for i in 0..8]) == "Completed steps so far: 3) s2; 4) s3; 5) s4; 6) s5; 7) s6; 8) s7."
+    assert two_places(0.0) == "0.00" && two_places(0.999) == "1.00" && two_places(0.914) == "0.91"
 }
 
 test "desktop_look: captures, and asks only what it is asked" {

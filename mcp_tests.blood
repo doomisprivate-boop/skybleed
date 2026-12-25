@@ -98,6 +98,11 @@ test "mcp: every action has its own parts" {
             action: .Click { button: "right", clicks: 2 }, at: .Some(DirectPoint { token: tok("f0"), x: 1.5, y: 2.0 }),
         }),
         (r#"{"action":"double-click","referent":"A."}"#, ReflexStep { action: .DoubleClick {}, referent: "A." }),
+        (r#"{"action":"drag","referent":"A.","to_referent":"B."}"#, ReflexStep { action: .Drag { to_referent: "B." }, referent: "A." }),
+        ("{\"action\":\"drag\",\"to_x\":3,\"to_y\":4.5,\"steps\":20,\"button\":\"right\",$at}", ReflexStep {
+            action: .Drag { to_x: .Some(3.0), to_y: .Some(4.5), button: "right", steps: 20 },
+            at: .Some(DirectPoint { token: tok("f0"), x: 1.5, y: 2.0 }),
+        }),
         (r#"{"action":"move","referent":"A.","step_id":"s","expect":"x"}"#, ReflexStep {
             action: .Move, referent: "A.", step_id: "s", expect: .Some("x"),
         }),
@@ -113,7 +118,8 @@ test "mcp: every action has its own parts" {
     for args in [
         r#"{"action":"fly"}"#, r#"{"action":"click","text":"x"}"#, r#"{"action":"type","text":"x","key":"a"}"#,
         r#"{"action":"click","dy":1}"#, r#"{"action":"key","key":"a","button":"left"}"#, r#"{"action":"double-click","clicks":2}"#,
-        r#"{"action":"click","redact":true}"#,
+        r#"{"action":"click","redact":true}"#, r#"{"action":"click","to_referent":"B."}"#, r#"{"action":"move","steps":3}"#,
+        r#"{"action":"drag","clicks":2}"#,
     ] {
         assert (try build_step(decode_args(args)?)) is .Err(.InvalidInput { .. })
     }

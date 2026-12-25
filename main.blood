@@ -1,5 +1,5 @@
-/// The `skybleed` program: looks at the windows of an argos session, takes planned steps in them, or serves that to MCP
-/// clients.
+/// The `skybleed` program: looks at the windows of a niri or an argos session, takes planned steps in them, goes for a goal there, or
+/// serves that to MCP clients.
 namespace skybleed
 
 priv const EXIT_FAILURE: u8 = 1
@@ -9,7 +9,7 @@ pub fn version() -> str {
     "0.0.1"
 }
 
-/// Exits 0 on success, 1 when a run stopped before its last step or on a failure, 2 on bad usage.
+/// Exits 0 on success, 1 when a run stopped before its last step or its goal, or on a failure, 2 on bad usage.
 pub fn main() -> u8
     needs {
         std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Unix, std.sys.Net,
@@ -29,9 +29,11 @@ pub fn main() -> u8
             return EXIT_USAGE
         }
     }
-    let (socket, access) = match command {
-        .Look { socket, access, .. } | .Run { socket, access, .. } | .Mcp { socket, access, .. } => (socket.clone(), access.clone())
-        .Targets { socket } | .Handoff { socket, .. } | .Conformance { socket, .. } => (socket.clone(), ModelAccess {})
+    let (backend, access) = match command {
+        .Look { backend, access, .. } | .Run { backend, access, .. } | .Do { backend, access, .. } | .Mcp { backend, access, .. } => {
+            (backend.clone(), access.clone())
+        }
+        .Targets { backend } | .Handoff { backend, .. } | .Conformance { backend, .. } => (backend.clone(), ModelAccess {})
         .Journal { path } => return print_journal(path)
     }
     // Only a question to a hosted model needs the key, so a missing one fails there.
@@ -43,9 +45,15 @@ pub fn main() -> u8
         std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(reach), bwl.ScmSys,
         Decider.Tiered(access.local_endpoint, api_key, access.endpoint)
     } {
-        match move (try ArgosLink.open(socket)) {
-            .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos } { run_command(command) }
-            .Err(e) => report_failure(.Desktop { err: desktop_failed(e) })
+        match backend {
+            .Argos { socket } => match move (try ArgosLink.open(socket)) {
+                .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos } { run_command(command) }
+                .Err(e) => report_failure(.Desktop { err: desktop_failed(e) })
+            }
+            .Niri { niri_socket, wayland_display } => match move (try NiriLink.open(niri_socket, wayland_display)) {
+                .Ok(link) => provide { NiriTransport.Live(move link), DesktopNiri } { run_command(command) }
+                .Err(e) => report_failure(.Desktop { err: niri_failed(e) })
+            }
         }
     }
 }
@@ -58,26 +66,39 @@ priv fn run_command(command: CliCommand) -> u8
             .Targets { .. } => print_json(desktop_targets()?, 0)
             .Look { target, image, ask_json, model, .. } => {
                 let ask: Vec<NamedQuestion> = if ask_json is .Some(path) { load_json(path)? } else { [] }
-                print_json(desktop_look(DesktopLookRequest { target: target.clone(), ask, include_image: image, model })?, 0)
+                print_json(desktop_look(DesktopLookRequest { target: pick_target(target)?, ask, include_image: image, model })?, 0)
             }
-            .Run { target, steps_json, journal, model, escalate, return_frame, .. } => {
-                let result = desktop_run(DesktopRunRequest {
-                    target: target.clone(),
-                    steps: load_json(steps_json)?,
+            .Run { target, steps, journal, model, escalate, return_frame, .. } => {
+                let planned: Vec<ReflexStep> = match steps {
+                    .File { path } => load_json(path)?
+                    .Given { steps } => steps.clone()
+                }
+                print_run(desktop_run(DesktopRunRequest {
+                    target: pick_target(target)?,
+                    steps: planned,
                     default_model: model,
                     escalate_model: escalate,
                     return_frame,
                     journal_path: journal.clone(),
-                })?
-                print_json(result, if result.status is .Done { 0 } else { EXIT_FAILURE })
+                })?)
             }
+            .Do { target, goal, budget, journal, model, escalate, return_frame, .. } => print_run(desktop_do(DesktopDoRequest {
+                target: pick_target(target)?,
+                goal: goal.clone(),
+                budget,
+                default_model: model,
+                escalate_model: escalate,
+                return_frame,
+                journal_path: journal.clone(),
+            })?)
             .Handoff { target, reason, .. } => {
-                let result = desktop_handoff(target, reason)?
+                let result = desktop_handoff(pick_target(target)?, reason)?
                 print_json(result, if result.handed_off { 0 } else { EXIT_FAILURE })
             }
             .Conformance { target, .. } => {
-                verify_desktop_conformance(target) catch { e => fail ReflexError.Desktop { err: e } }
-                print_out("'${target.value}' conforms\n", 0)
+                let picked = pick_target(target)?
+                verify_desktop_conformance(picked) catch { e => fail ReflexError.Desktop { err: e } }
+                print_out("'${picked.value}' conforms\n", 0)
             }
             .Mcp { setup, .. } => {
                 run_mcp_stdio(setup)?
@@ -104,6 +125,12 @@ priv fn print_journal(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 priv fn report_failure(e: ReflexError) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("skybleed: ${error_text(e)}")
     EXIT_FAILURE
+}
+
+/// Prints `result`, and for people what it comes to, apart from it.
+priv fn print_run(result: DesktopRunResult) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(run_summary(result))
+    print_json(result, if result.status is .Done { 0 } else { EXIT_FAILURE })
 }
 
 priv fn print_json<T: std.Json>(value: T, status: u8) -> u8 needs { std.sys.Stdio } {

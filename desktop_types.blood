@@ -123,6 +123,7 @@ pub struct Settled {
 @derive(std.Json, std.Eq, std.Show)
 pub enum DesktopEvent {
     Click { x: f64, y: f64, button: str = "left", clicks: u32 = 1 }
+    Drag { x1: f64, y1: f64, x2: f64, y2: f64, button: str = "left", steps: u32 = 8 }
     Move { x: f64, y: f64 }
     Scroll { x: f64, y: f64, dx: f64, dy: f64 }
     Type { text: str, redact: bool = false }

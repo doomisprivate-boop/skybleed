@@ -158,6 +158,38 @@ test "desktop argos: points go out window-local, and only the first event tells 
     }
 }
 
+test "desktop argos: a drag goes out as its moves with the button held, and counts as one event" {
+    let drag = DesktopEvent.Drag { x1: 10.0, y1: 20.0, x2: 30.0, y2: 0.0, button: "middle", steps: 4 }
+    provide { ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        assert Desktop.act(win7(), basis, [drag.clone(), .Key { key: "a" }], .WholeTarget)? is .Applied { applied: 2, .. }
+        let sent: Vec<BatchInput> = [
+            .Move { x: 6.0, y: 18.0, expect_seq: .Some(10) }, .Down { x: 6.0, y: 18.0, button: "middle" },
+            .Move { x: 11.0, y: 13.0 }, .Move { x: 16.0, y: 8.0 }, .Move { x: 21.0, y: 3.0 }, .Move { x: 26.0, y: -2.0 },
+            .Up { x: 26.0, y: -2.0, button: "middle" }, .Key { key: "a" },
+        ]
+        assert ArgosSpy.take_calls() == ["frame 7 true", "batch 7 true ${std.json.encode(sent)}"]
+    }
+    for (steps, moves) in [(0u32, 1u64), (1, 1), (32, 32), (4_000_000_000, 32)] {
+        provide { ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos } {
+            Desktop.act(win7(), tok("argos:7:10"), [.Drag { x1: 0.0, y1: 0.0, x2: 7.0, y2: 9.0, steps }], .None)?
+            let sent = ArgosSpy.take_calls()[1].clone()
+            // One more move goes to the start.
+            assert sent.split("{\"Move\"").len() == moves + 2
+            assert sent.contains(r#"{"Move":{"x":3.0,"y":7.0,"expect_seq":null}},{"Up""#)
+        }
+    }
+    // The drag is 7 inputs, and one that was cut short is not taken for none.
+    for (applied, begun) in [(0u64, 0u64), (1, 1), (2, 2), (8, 2), (9, 3)] {
+        assert events_begun([.Key { key: "a" }, drag.clone(), .Key { key: "b" }], applied) == begun
+    }
+    let cut = BatchApplyOutcome.Stale { applied: 3, total: 7, expected_seq: 10, actual_seq: 11 }
+    provide { ScriptedArgos(SessionScript { frames: [window_frame(10)], batches: [cut] }), DesktopArgos } {
+        let basis = Desktop.capture(win7(), true)?.token
+        assert Desktop.act(win7(), basis, [drag], button_guard([]))? is .Stale { applied: 1, .. }
+    }
+}
+
 test "desktop argos: points go by the frame they were seen on, also when the corner moved since" {
     let moved = RawFrame { origin_x: 0, origin_y: 0, ..window_frame(11) }
     provide { ScriptedArgos(SessionScript { frames: [window_frame(10), moved, window_frame(12)] }), DesktopArgos } {

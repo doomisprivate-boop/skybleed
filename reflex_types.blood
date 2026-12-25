@@ -9,6 +9,7 @@ namespace skybleed
 pub enum Action {
     Click { button: str = "left", clicks: u32 = 1 }
     DoubleClick { button: str = "left" }
+    Drag { to_referent: str = "", to_x: Option<f64> = .None, to_y: Option<f64> = .None, button: str = "left", steps: u32 = 8 }
     Move
     Scroll { dx: f64 = 0.0, dy: f64 = 0.0 }
     Type { text: str, redact: bool = false }
@@ -133,6 +134,24 @@ pub struct StepOutcomeSummary {
     pub events_applied: u64
     pub postcond_prob: Option<f64> = .None
     pub elapsed_ms: u64
+    pub summary: str = ""
+}
+
+/// Request for `desktop_do`: pure-`d1` goal-relative reflex sprint (zero internal LLM planner).
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopDoRequest {
+    pub target: TargetId
+    pub goal: str
+    pub budget: ReflexBudget = ReflexBudget {}
+    pub thresholds: ReflexThresholds = ReflexThresholds {}
+    pub default_model: ModelTier = .Small
+    pub escalate_model: Option<ModelTier> = .Some(.Ultra)
+    pub quiet_ms: u64 = 250
+    pub idle_timeout_ms: u64 = 3000
+    pub include_popups: bool = true
+    pub return_frame: ReturnFrameMode = .OnStop
+    pub journal_path: Option<str> = .None
+    pub ignore_rects: Vec<Rect> = []
 }
 
 /// Structured handback returned by `desktop_run` to the calling MCP agent or CLI.

@@ -330,6 +330,18 @@ priv fn ArgosClient.wire_event(c: ArgosClient, win_id: u64, event: BatchInput) -
                 button: .Some(button.clone()), clicks: .Some(clicks),
             }
         }
+        .Down { x, y, button, expect_seq } => {
+            let (px, py) = c.frame_point(win_id, x, y)?
+            WireBatchEvent {
+                kind: "pointer", expect_seq, pointer_kind: .Some("down"), x: .Some(px), y: .Some(py), button: .Some(button.clone()),
+            }
+        }
+        .Up { x, y, button, expect_seq } => {
+            let (px, py) = c.frame_point(win_id, x, y)?
+            WireBatchEvent {
+                kind: "pointer", expect_seq, pointer_kind: .Some("up"), x: .Some(px), y: .Some(py), button: .Some(button.clone()),
+            }
+        }
         .Move { x, y, expect_seq } => {
             let (px, py) = c.frame_point(win_id, x, y)?
             WireBatchEvent { kind: "pointer", expect_seq, pointer_kind: .Some("move"), x: .Some(px), y: .Some(py) }

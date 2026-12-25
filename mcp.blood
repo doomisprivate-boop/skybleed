@@ -50,6 +50,10 @@ priv struct McpStep {
     dy: Option<f64> = .None
     button: Option<str> = .None
     clicks: Option<u32> = .None
+    to_referent: str = ""
+    to_x: Option<f64> = .None
+    to_y: Option<f64> = .None
+    steps: Option<u32> = .None
     expect: Option<str> = .None
     repeat: Option<RepeatSpec> = .None
     ignore_rects: Vec<Rect> = []
@@ -99,8 +103,8 @@ priv const LOOK_SCHEMA: str = r#"{"type":"object","properties":{
 priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
 "target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
 "steps":{"type":"array","minItems":1,"items":{"type":"object","properties":{
-"action":{"type":"string","enum":["click","double-click","move","scroll","type","key"]},
-"referent":{"type":"string","description":"What to act on, as it looks: The blue 'Save' button at the top right. Leave out for type and key into what has the focus."},
+"action":{"type":"string","enum":["click","double-click","drag","move","scroll","type","key"]},
+"referent":{"type":"string","description":"What to act on, as it looks: The blue 'Save' button at the top right. Of drag: what to take hold of. Leave out for type and key into what has the focus, and for scroll in the middle of the window."},
 "at":{"type":"object","properties":{"token":{"type":"string","description":"token.opaque of the frame that x and y are pixels of."},"x":{"type":"number"},"y":{"type":"number"}},"required":["token","x","y"],"additionalProperties":false,"description":"An exact point instead of a referent. Needs no model."},
 "text":{"type":"string","description":"Text of type. It is added at the caret. With a referent, that is clicked first."},
 "redact":{"type":"boolean","default":false,"description":"Keep the text of type away from the model and all records."},
@@ -109,6 +113,9 @@ priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
 "dx":{"type":"number"},"dy":{"type":"number","description":"Of scroll. Positive is down."},
 "button":{"type":"string","enum":["left","right","middle"],"default":"left"},
 "clicks":{"type":"integer","minimum":1,"default":1,"description":"Of click."},
+"to_referent":{"type":"string","description":"Of drag: where to let go, as it looks. Leave out with to_x and to_y."},
+"to_x":{"type":"number","description":"Of drag: where to let go, in frame pixels. Needs to_y."},"to_y":{"type":"number"},
+"steps":{"type":"integer","minimum":1,"maximum":32,"default":8,"description":"Of drag: how many moves it is made of."},
 "expect":{"type":"string","description":"What must be visible afterwards, as a yes or no question: Did the Settings dialog open? Costs a decision, so leave it out where you need no proof."},
 "repeat":{"type":"object","properties":{"until":{"type":"string","description":"What ends the repetition, as a yes or no question about the window."},"max":{"type":"integer","minimum":1,"default":8}},"required":["until"],"additionalProperties":false,"description":"Take the step again and again until something is visible, such as a scroll."},
 "ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false},"description":"Rectangles in frame pixels whose changes count for nothing: clocks, carets, spinners."},
@@ -288,20 +295,26 @@ priv fn build_action(s: McpStep) -> Action fails { ReflexError } {
     if kind != "scroll" && (s.dx is .Some(_) || s.dy is .Some(_)) {
         fail invalid("'$kind' takes no dx and no dy")
     }
-    if !(kind is "click" | "double-click") && s.button is .Some(_) {
+    if !(kind is "click" | "double-click" | "drag") && s.button is .Some(_) {
         fail invalid("'$kind' takes no button")
     }
     if kind != "click" && s.clicks is .Some(_) {
         fail invalid("'$kind' takes no clicks")
     }
+    if kind != "drag" && (!s.to_referent.is_empty() || s.to_x is .Some(_) || s.to_y is .Some(_) || s.steps is .Some(_)) {
+        fail invalid("'$kind' takes no to_referent, to_x, to_y and steps")
+    }
     match kind {
+        "drag" => .Drag {
+            to_referent: s.to_referent.clone(), to_x: s.to_x, to_y: s.to_y, button: s.button.clone() ?? "left", steps: s.steps ?? 8,
+        }
         "click" => .Click { button: s.button.clone() ?? "left", clicks: s.clicks ?? 1 }
         "double-click" => .DoubleClick { button: s.button.clone() ?? "left" }
         "move" => .Move
         "scroll" => .Scroll { dx: s.dx ?? 0.0, dy: s.dy ?? 0.0 }
         "type" => .Type { text: s.text.clone() ?? "", redact: s.redact }
         "key" => .Key { key: s.key.clone() ?? "", mods: s.mods.clone() }
-        _ => fail invalid("unknown action '$kind', expected click, double-click, move, scroll, type or key")
+        _ => fail invalid("unknown action '$kind', expected click, double-click, drag, move, scroll, type or key")
     }
 }
 
