@@ -4,91 +4,114 @@ namespace skybleed
 /// Returns the usage text.
 pub fn cli_usage() -> str {
     """
-    usage: skybleed COMMAND --socket PATH ...
+    usage: skybleed COMMAND [OPTIONS]
 
-      act --socket PATH --win ID --referent TEXT --action ACTION --expect TEXT [--risk safe|commit]
-          [--text STR] [--redact] [--key KEY] [--mods MOD,MOD] [--dx N] [--dy N] [--trace PATH] [--endpoint URL]
-      act-batch --socket PATH --win ID --steps-json FILE --expect TEXT [--risk safe|commit] [--trace PATH]
-          [--endpoint URL]
-      done --socket PATH --win ID --claim TEXT [--evidence-question TEXT] [--evidence-box TEXT] [--non-visual-ok]
-      compile-plan --name NAME --traces FILE --out FILE [--done-claim TEXT] [--done-evidence-box TEXT]
-      replay --socket PATH --win ID --plan FILE [--trace PATH] [--non-visual-ok] [--endpoint URL]
-      mcp --socket PATH [--trace PATH] [--endpoint URL]
+      targets --socket PATH
+      look --socket PATH --target ID [--image] [--ask-json FILE] [--model local|small|ultra]
+          [--endpoint URL] [--local-endpoint URL]
+      run --socket PATH --target ID --steps-json FILE [--journal PATH] [--model local|small|ultra]
+          [--escalate small|ultra|none] [--return-frame on-stop|always|never] [--endpoint URL] [--local-endpoint URL]
+      handoff --socket PATH --target ID --reason TEXT
+      conformance --socket PATH --target ID
+      journal --path FILE
+      mcp --socket PATH [--journal PATH] [--model local|small|ultra] [--escalate small|ultra|none]
+          [--endpoint URL] [--local-endpoint URL]
 
-    ACTION is click, double-click, move, scroll, type or key. The socket is the agent.sock of an argos session. type and
-    key go to what has the focus when --referent is left out. --redact keeps the text of type away from the model and
-    the journal. --non-visual-ok says that you verified the claim elsewhere. --trace appends one JSON line for each step.
-    The key of the Liquid API is read from LIQUID_API_KEY.
+    The socket is the agent.sock of an argos session, and ID is one that targets lists, such as win:1. The key of the
+    Liquid API is read from LIQUID_API_KEY. The model local is asked at --local-endpoint, a server on this computer, and
+    needs no key.
 
-    act-batch takes 1 to 8 steps from a JSON file, such as
-    [{"referent":"The Name field.","action":{"Type":{"text":"Ada"}}},{"referent":"","action":{"Key":{"key":"Tab"}}}]
-    compile-plan makes a plan of the steps in a trace that advanced, except batches, and replay takes its steps again
-    until one does not advance.
+    run takes its steps from a JSON file, such as
+    [{"referent":"The Name field.","action":{"Type":{"text":"Ada"}}},
+     {"referent":"The Save button.","action":{"Click":{}},"expect":"Did it save?"}]
+    Steps up to the next one with expect, repeat or at go out together. --ask-json holds questions, such as
+    [{"name":"saved","question":{"Noul":{"instructions":"Is a green banner visible?"}}}]
+    conformance moves the pointer to the middle of the target and presses nothing. --journal appends one JSON line for
+    each event of a run, and journal reads such a file.
 
-    act, act-batch, done and replay exit with 0 when the step advanced, the claim is verified or the plan completed, with
-    1 when not, and with 2 on bad usage.
+    run exits with 0 when all steps are done and with 1 when not. Bad usage exits with 2.
     """
+}
+
+/// Where the decision models are.
+@derive(std.Eq, std.Show)
+pub struct ModelAccess {
+    pub endpoint: str = LIQUID_ENDPOINT
+    pub local_endpoint: Option<str> = .None
+}
+
+/// What the runs of an MCP server have in common.
+@derive(std.Eq, std.Show)
+pub struct McpSetup {
+    pub journal: Option<str> = .None
+    pub model: ModelTier = .Small
+    pub escalate: Option<ModelTier> = .Some(.Ultra)
 }
 
 /// A parsed command line.
 @derive(std.Eq, std.Show)
 pub enum CliCommand {
-    Act { socket: str, trace: Option<str>, endpoint: str, request: ActRequest }
-    ActBatch { socket: str, trace: Option<str>, endpoint: str, win_id: u64, steps_json: str, expect: str, risk: RiskTier }
-    Done { socket: str, request: DoneRequest }
-    CompilePlan { name: str, traces: str, out: str, done_claim: Option<str>, done_evidence_box: Option<str> }
-    Replay { socket: str, trace: Option<str>, endpoint: str, win_id: u64, plan: str, non_visual_verified: bool }
-    Mcp { socket: str, trace: Option<str>, endpoint: str }
+    Targets { socket: str }
+    Look { socket: str, access: ModelAccess, target: TargetId, image: bool, ask_json: Option<str>, model: ModelTier }
+    Run {
+        socket: str
+        access: ModelAccess
+        target: TargetId
+        steps_json: str
+        journal: Option<str>
+        model: ModelTier
+        escalate: Option<ModelTier>
+        return_frame: ReturnFrameMode
+    }
+    Handoff { socket: str, target: TargetId, reason: str }
+    Conformance { socket: str, target: TargetId }
+    Journal { path: str }
+    Mcp { socket: str, access: ModelAccess, setup: McpSetup }
 }
 
 /// Parses `args`, the arguments after the program name. An unknown, repeated, inapplicable or malformed one fails
 /// `InvalidInput`.
-pub fn parse_cli_args(args: [str]) -> CliCommand fails { SkybleedError } {
+pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
     if args.is_empty() {
         fail invalid("missing command")
     }
     let name = args[0].clone()
     let options = scan_options(args[1..args.len()])?
-    let command = match name {
-        "act" => parse_act(mut options)?
-        "act-batch" => .ActBatch {
+    let command: CliCommand = match name {
+        "targets" => .Targets { socket: required(mut options, "--socket")? }
+        "look" => .Look {
             socket: required(mut options, "--socket")?,
-            trace: options.remove("--trace"),
-            endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
-            win_id: parse_id(required(mut options, "--win")?)?,
+            access: take_access(mut options),
+            target: take_target(mut options)?,
+            image: options.remove("--image").is_some(),
+            ask_json: options.remove("--ask-json"),
+            model: parse_model(options.remove("--model") ?? "small")?,
+        }
+        "run" => .Run {
+            socket: required(mut options, "--socket")?,
+            access: take_access(mut options),
+            target: take_target(mut options)?,
             steps_json: required(mut options, "--steps-json")?,
-            expect: required(mut options, "--expect")?,
-            risk: parse_risk(options.remove("--risk") ?? "safe")?,
+            journal: options.remove("--journal"),
+            model: parse_model(options.remove("--model") ?? "small")?,
+            escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
+            return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
         }
-        "compile-plan" => .CompilePlan {
-            name: required(mut options, "--name")?,
-            traces: required(mut options, "--traces")?,
-            out: required(mut options, "--out")?,
-            done_claim: options.remove("--done-claim"),
-            done_evidence_box: options.remove("--done-evidence-box"),
-        }
-        "replay" => .Replay {
+        "handoff" => .Handoff {
             socket: required(mut options, "--socket")?,
-            trace: options.remove("--trace"),
-            endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
-            win_id: parse_id(required(mut options, "--win")?)?,
-            plan: required(mut options, "--plan")?,
-            non_visual_verified: options.remove("--non-visual-ok").is_some(),
+            target: take_target(mut options)?,
+            reason: required(mut options, "--reason")?,
         }
-        "done" => CliCommand.Done {
-            socket: required(mut options, "--socket")?,
-            request: DoneRequest {
-                win_id: parse_id(required(mut options, "--win")?)?,
-                claim: required(mut options, "--claim")?,
-                evidence_question: options.remove("--evidence-question"),
-                evidence_box: options.remove("--evidence-box"),
-                non_visual_verified: options.remove("--non-visual-ok").is_some(),
-            },
-        }
+        "conformance" => .Conformance { socket: required(mut options, "--socket")?, target: take_target(mut options)? }
+        "journal" => .Journal { path: required(mut options, "--path")? }
         "mcp" => .Mcp {
             socket: required(mut options, "--socket")?,
-            trace: options.remove("--trace"),
-            endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
+            access: take_access(mut options),
+            setup: McpSetup {
+                journal: options.remove("--journal"),
+                model: parse_model(options.remove("--model") ?? "small")?,
+                escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
+            },
         }
         _ => fail invalid("unknown command '$name'")
     }
@@ -98,35 +121,8 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { SkybleedError } {
     command
 }
 
-priv fn parse_act(mut options: Map<str, str>) -> CliCommand fails { SkybleedError } {
-    let parts = ActionParts {
-        kind: required(mut options, "--action")?,
-        text: options.remove("--text"),
-        redact: options.remove("--redact").is_some(),
-        key: options.remove("--key"),
-        mods: match options.remove("--mods") {
-            .Some(list) => list.split(",")
-            .None => []
-        },
-        dx: parse_offset("--dx", options.remove("--dx"))?,
-        dy: parse_offset("--dy", options.remove("--dy"))?,
-    }
-    .Act {
-        socket: required(mut options, "--socket")?,
-        trace: options.remove("--trace"),
-        endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
-        request: ActRequest {
-            win_id: parse_id(required(mut options, "--win")?)?,
-            referent: options.remove("--referent") ?? "",
-            action: build_action(parts)?,
-            expect: required(mut options, "--expect")?,
-            risk: parse_risk(options.remove("--risk") ?? "safe")?,
-        },
-    }
-}
-
 /// The options in `args`, written `--name VALUE` or `--name=VALUE`. A flag has an empty value.
-priv fn scan_options(args: [str]) -> Map<str, str> fails { SkybleedError } {
+priv fn scan_options(args: [str]) -> Map<str, str> fails { ReflexError } {
     let options: Map<str, str> = Map.new()
     let i: u64 = 0
     while i < args.len() {
@@ -140,15 +136,14 @@ priv fn scan_options(args: [str]) -> Map<str, str> fails { SkybleedError } {
             .Err(_) => (arg.clone(), .None)
         }
         let value = match name {
-            "--redact" | "--non-visual-ok" => {
+            "--image" => {
                 if given is .Some(_) {
                     fail invalid("option '$name' takes no value")
                 }
                 ""
             }
-            "--socket" | "--win" | "--referent" | "--action" | "--expect" | "--risk" | "--text" | "--key" | "--mods" | "--dx"
-            | "--dy" | "--trace" | "--endpoint" | "--claim" | "--evidence-question" | "--evidence-box" | "--steps-json"
-            | "--name" | "--traces" | "--out" | "--done-claim" | "--done-evidence-box" | "--plan" => match given {
+            "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
+            | "--endpoint" | "--local-endpoint" | "--reason" | "--path" => match given {
                 .Some(value) => value.clone()
                 .None => {
                     if i == args.len() {
@@ -168,7 +163,7 @@ priv fn scan_options(args: [str]) -> Map<str, str> fails { SkybleedError } {
     options
 }
 
-priv fn required(mut options: Map<str, str>, name: str) -> str fails { SkybleedError } {
+priv fn required(mut options: Map<str, str>, name: str) -> str fails { ReflexError } {
     let value = options.remove(name) ?? ""
     if value.is_empty() {
         fail invalid("missing $name")
@@ -176,116 +171,88 @@ priv fn required(mut options: Map<str, str>, name: str) -> str fails { SkybleedE
     value
 }
 
-priv fn parse_id(text: str) -> u64 fails { SkybleedError } {
-    std.num.parse_u64(text) catch { _ => fail invalid("--win must be a window ID, got '$text'") }
+priv fn take_target(mut options: Map<str, str>) -> TargetId fails { ReflexError } {
+    TargetId { value: required(mut options, "--target")? }
 }
 
-priv fn parse_offset(name: str, given: Option<str>) -> Option<f64> fails { SkybleedError } {
-    let .Some(text) = given else { return .None }
-    .Some(std.num.parse_f64(text) catch { _ => fail invalid("$name must be a number, got '$text'") })
+priv fn take_access(mut options: Map<str, str>) -> ModelAccess {
+    ModelAccess {
+        endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
+        local_endpoint: options.remove("--local-endpoint"),
+    }
 }
 
-priv fn invalid(detail: str) -> SkybleedError {
-    SkybleedError.InvalidInput { detail: detail.clone() }
+priv fn invalid(detail: str) -> ReflexError {
+    ReflexError.InvalidInput { detail: detail.clone() }
 }
 
-/// `"safe"` or `"commit"` as a tier.
-priv fn parse_risk(name: str) -> RiskTier fails { SkybleedError } {
+priv fn parse_model(name: str) -> ModelTier fails { ReflexError } {
     match name {
-        "safe" => .Safe
-        "commit" => .Commit
-        _ => fail invalid("risk must be safe or commit, got '$name'")
+        "local" => .Local
+        "small" => .Small
+        "ultra" => .Ultra
+        _ => fail invalid("a model is local, small or ultra, not '$name'")
     }
 }
 
-/// An action as the command line and MCP spell it.
-priv struct ActionParts {
-    kind: str
-    text: Option<str>
-    redact: bool
-    key: Option<str>
-    mods: Vec<str>
-    dx: Option<f64>
-    dy: Option<f64>
+priv fn parse_escalate(name: str) -> Option<ModelTier> fails { ReflexError } {
+    match name {
+        "none" => .None
+        "small" => .Some(.Small)
+        "ultra" => .Some(.Ultra)
+        _ => fail invalid("a model to escalate to is small, ultra or none, not '$name'")
+    }
 }
 
-/// The action that `p` spells. A part that its kind has no use for fails, since the caller meant something by it.
-priv fn build_action(p: ActionParts) -> Action fails { SkybleedError } {
-    let kind = p.kind.clone()
-    if kind != "type" && (p.text is .Some(_) || p.redact) {
-        fail invalid("'$kind' takes no text")
+priv fn parse_return_frame(name: str) -> ReturnFrameMode fails { ReflexError } {
+    match name {
+        "on-stop" => .OnStop
+        "always" => .Always
+        "never" => .Never
+        _ => fail invalid("a frame is returned on-stop, always or never, not '$name'")
     }
-    if kind != "key" && (p.key is .Some(_) || !p.mods.is_empty()) {
-        fail invalid("'$kind' takes no key and no mods")
+}
+
+/// Reads the JSON file at `path`.
+priv fn load_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { ReflexError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail invalid("cannot read '$path': ${kind.message()}")
+        std.Malformed { .. } => fail invalid("'$path' is not UTF-8")
     }
-    if kind != "scroll" && (p.dx is .Some(_) || p.dy is .Some(_)) {
-        fail invalid("'$kind' takes no dx and no dy")
-    }
-    match kind {
-        "click" => .Click {}
-        "double-click" => .DoubleClick {}
-        "move" => .Move
-        "scroll" => {
-            let (dx, dy) = (p.dx ?? 0.0, p.dy ?? 0.0)
-            if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
-                fail invalid("'scroll' needs a finite dx or dy other than 0")
+    std.json.decode<T>(text) catch { bad => fail invalid("'$path': ${bad.format()}") }
+}
+
+/// Tells how many records the journal at `path` holds, and how each of its runs ended.
+priv fn journal_summary(path: str) -> str needs { std.sys.Fs } fails { ReflexError } {
+    let records = read_journal(path) catch { e => fail .Journal { err: e } }
+    let started: u64 = 0
+    let ends = ""
+    for record in records {
+        match record.event {
+            .RunStarted { .. } => started += 1
+            .RunStopped { run_id, status, events_applied, reason, total_decider_calls, elapsed_ms, .. } => {
+                ends.push("$run_id ${std.json.encode(status)}: $events_applied events, $total_decider_calls decisions, $elapsed_ms ms: $reason\n")
             }
-            .Scroll { dx, dy }
+            _ => ()
         }
-        "type" => match p.text {
-            .Some(text) if !text.is_empty() => .Type { text: text.clone(), redact: p.redact }
-            _ => fail invalid("'type' needs a text")
-        }
-        "key" => match p.key {
-            .Some(key) if !key.is_empty() && !p.mods.contains("") => .Key { key: key.clone(), mods: p.mods.clone() }
-            _ => fail invalid("'key' needs a key, and no empty name in mods")
-        }
-        _ => fail invalid("unknown action '$kind', expected click, double-click, move, scroll, type or key")
     }
-}
-
-/// Reads the steps of a batch from the JSON file at `path`.
-priv fn load_batch_steps(path: str) -> Vec<BatchStep> needs { std.sys.Fs } fails { SkybleedError } {
-    let text = read_input(path)?
-    std.json.decode<Vec<BatchStep>>(text) catch { bad => fail invalid("'$path': ${bad.format()}") }
-}
-
-/// What a step came to, for the caller to decide on.
-@derive(std.Json, std.Eq, std.Show)
-pub struct ActReport {
-    pub outcome: Outcome
-    pub box_confidence: f64
-    pub postcond_prob: Option<f64>
-    pub decider_calls: u32
-    pub cost_usd: f64
-    pub elapsed_ms: u64
-}
-
-/// The report of the step that `trace` records.
-pub fn ActReport.of(trace: ActTrace) -> ActReport {
-    ActReport {
-        outcome: trace.outcome.clone(),
-        box_confidence: trace.box_confidence,
-        postcond_prob: trace.postcond_prob,
-        decider_calls: trace.decider_calls,
-        cost_usd: trace.total_cost_usd,
-        elapsed_ms: trace.elapsed_ms,
-    }
+    "${records.len()} records, $started runs\n$ends"
 }
 
 /// `e` in a sentence for people.
-pub fn error_text(e: SkybleedError) -> str {
+pub fn error_text(e: ReflexError) -> str {
     match e {
-        .Argos { err: .Io { detail } } => "argos: $detail"
-        .Argos { err: .Protocol { detail } } => "argos broke the protocol: $detail"
-        .Argos { err: .Rpc { code, message } } => "argos refused: $message ($code)"
+        .InvalidInput { detail } => detail.clone()
+        .Desktop { err: .NotFound { detail } } => detail.clone()
+        .Desktop { err: .Unsupported { detail } } => "not supported: $detail"
+        .Desktop { err: .InvalidToken { detail } } => "invalid token: $detail"
+        .Desktop { err: .Io { detail } | .Protocol { detail } } => detail.clone()
         .Decider { err: .MissingApiKey } => "LIQUID_API_KEY is not set"
         .Decider { err: .InvalidRequest { detail } } => "invalid decision request: $detail"
         .Decider { err: .Http { status, detail } } => "the decision model answered with status $status: $detail"
         .Decider { err: .Decode { detail } } => "the decision model answered in an unknown way: $detail"
+        .Journal { err: .Io { detail } } => detail.clone()
+        .Journal { err: .Decode { line, detail } } => "line $line of the journal: $detail"
         .Encode { detail } => "cannot encode $detail"
-        .BudgetExhausted { detail } => "budget exhausted: $detail"
-        .LoopDetected { step_id } => "loop detected: step '$step_id' had the same effect on the same window before"
-        .InvalidInput { detail } => detail.clone()
     }
 }

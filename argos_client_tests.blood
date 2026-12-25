@@ -74,6 +74,22 @@ test "argos client: frame_attach brings the file, and a frame is read out of it"
     }
 }
 
+test "argos client: windows are listed, and count as focused" {
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, bwl.ScmSys } {
+        let d = FakeDaemon.open()?
+        defer FakeDaemon.close(move d)
+        d.asked()?
+        let shown = r#""result":[{"win_id":3,"pid":9,"app_id":"foot","title":"~","parent_win_id":null,"width":80,"height":24,"mapped":true}]"#
+        std.sys.Net.send(d.far, reply_line(2, shown))?
+        assert fetch_windows(mut d.client)? == [ArgosWindowInfo { win_id: 3, app_id: "foot", title: "~", width: 80, height: 24, focused: true }]
+        assert d.asked()?.contains(r#""method":"windows","params":{}"#)
+        std.sys.Net.send(d.far, reply_line(3, "\"result\":[]"))?
+        assert fetch_windows(mut d.client)?.is_empty()
+        std.sys.Net.send(d.far, reply_line(4, "\"result\":[{\"win_id\":3}]"))?
+        assert (try fetch_windows(mut d.client)) is .Err(.Protocol { .. })
+    }
+}
+
 test "argos client: a batch goes out in one request, with its points counted from the corner of the frame" {
     provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, bwl.ScmSys } {
         let d = FakeDaemon.open()?

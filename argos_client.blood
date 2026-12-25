@@ -173,6 +173,9 @@ pub layer ArgosTransport.Live(move link: ArgosLink): ArgosTransport needs { std.
     let held: std.sync.Shared<std.sync.Mutex<ArgosClient>> = share_argos_client(move link)
     defer release_argos_client(move held)
 
+    fn list_windows() -> Vec<ArgosWindowInfo> fails { ArgosClientError } {
+        held.with_mutex(|mut c: ArgosClient| -> Vec<ArgosWindowInfo> { fetch_windows(mut c)? })
+    }
     fn read_frame(win_id: u64, include_popups: bool) -> RawFrame fails { ArgosClientError } {
         held.with_mutex(|mut c: ArgosClient| -> RawFrame { fetch_frame(mut c, win_id, include_popups)? })
     }
@@ -258,6 +261,14 @@ priv fn call_argos(mut c: ArgosClient, method: str, params_json: str, waits_ms: 
     }
     close_argos_link(std.mem.replace(mut c.link, .Some(move link)))
     reply
+}
+
+/// Lists the windows of the session. The daemon tells no focus: each window believes that it has it.
+priv fn fetch_windows(mut c: ArgosClient) -> Vec<ArgosWindowInfo>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { ArgosClientError }
+{
+    result_of<Vec<ArgosWindowInfo>>("windows", call_argos(mut c, "windows", "{}", 0)?)?
 }
 
 /// Captures a window and copies its pixels out of the memory file, before a later frame overwrites them.

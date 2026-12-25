@@ -1,0 +1,67 @@
+/// Public contracts for `Desktop.Replay` (deterministic fault-injecting fake implementing
+/// `service Desktop`) and cap-keyed conformance verification.
+namespace skybleed
+
+/// One deterministic frame served by `Desktop.Replay`.
+@derive(std.Eq, std.Show)
+pub struct ReplayFrameSpec {
+    pub token: FrameToken
+    pub width: u32
+    pub height: u32
+    /// Fill shade for quick synthetic frames when `rgba` is empty; ignored if `rgba` is non-empty.
+    pub shade: u8 = 0
+    /// Optional explicit RGBA8 buffer (`width * height * 4` bytes).
+    pub rgba: Vec<u8> = []
+}
+
+/// Scripted behavior or fault injected by `Desktop.Replay` on `Desktop.act`.
+@derive(std.Json, std.Eq, std.Show)
+pub enum ActFault {
+    /// Apply all events cleanly and advance to `next_token`.
+    Apply { next_token: FrameToken, checked_gap_us: u64 = 12000 }
+    /// Report a stale window (optionally after `applied` events already landed).
+    Stale { applied: u64, changed: Vec<Rect>, next_token: FrameToken }
+    /// Simulate off-target noise at `noise_rect`: `InputGuard.Region` disjoint from `noise_rect`
+    /// rebases cleanly to `next_token` and applies all events; overlapping or `WholeTarget` returns `Stale`.
+    RegionNoise { noise_rect: Rect, next_token: FrameToken, checked_gap_us: u64 = 12000 }
+    /// Target closed or disappeared before/during injection.
+    TargetLost { applied: u64, why: str }
+    /// Target is explicitly locked by an attached viewer.
+    Locked { applied: u64, reason: str }
+}
+
+/// Scripted outcome injected by `Desktop.Replay` on `Desktop.settle`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SettleScript {
+    pub quiet: bool = true
+    pub token: FrameToken
+    pub changed_rects: Vec<Rect> = []
+    pub damage_overflow: bool = false
+    pub ignored_updates: u64 = 0
+}
+
+/// Complete deterministic scenario driving `Desktop.Replay`.
+@derive(std.Eq, std.Show)
+pub struct ReplayScenario {
+    pub caps: DesktopCaps
+    pub targets: Vec<TargetInfo>
+    /// Served in order on `capture`; the last frame repeats once exhausted.
+    pub frames: Vec<ReplayFrameSpec>
+    /// Consumed in order on `act`; defaults to clean `Apply` once exhausted.
+    pub act_faults: Vec<ActFault> = []
+    /// Consumed in order on `settle`; defaults to quiet on current token once exhausted.
+    pub settles: Vec<SettleScript> = []
+    /// Return value of explicit `Desktop.handoff` calls.
+    pub handoff_ok: bool = true
+}
+
+/// Observed call log captured by `Desktop.Replay` (redacted `Type` payloads are scrubbed).
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReplayTrace {
+    pub calls: Vec<str>
+}
+
+/// Companion inspection service provided alongside `Desktop` by `Desktop.Replay`.
+pub service ReplaySpy {
+    fn snapshot() -> ReplayTrace
+}

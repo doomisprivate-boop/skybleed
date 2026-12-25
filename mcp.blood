@@ -1,290 +1,322 @@
-/// The `skybleed mcp` server: `act`, `act_batch`, `replay_plan` and `verify_done` as tools over [[ArgosTransport]] and [[Decider]].
+/// The `skybleed mcp` server: `desktop_targets`, `desktop_look`, `desktop_run` and `desktop_handoff` as tools over
+/// [[Desktop]] and [[Decider]].
 namespace skybleed
 
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpTargetsArgs {}
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct McpActArgs {
-    win_id: u64
-    referent: str
+priv struct McpAsk {
+    name: str
+    kind: str
+    instructions: str
+    true_criteria: Option<str> = .None
+    false_criteria: Option<str> = .None
+    options: Vec<ChoiceOption> = []
+    max: u32 = 16
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpLookArgs {
+    target: str
+    ask: Vec<McpAsk> = []
+    include_image: bool = false
+    include_popups: bool = true
+    model: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpPoint {
+    token: str
+    x: f64
+    y: f64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpStep {
     action: str
-    expect: str
-    risk: str
+    referent: str = ""
+    at: Option<McpPoint> = .None
     text: Option<str> = .None
     redact: bool = false
     key: Option<str> = .None
     mods: Vec<str> = []
     dx: Option<f64> = .None
     dy: Option<f64> = .None
+    button: Option<str> = .None
+    clicks: Option<u32> = .None
+    expect: Option<str> = .None
+    repeat: Option<RepeatSpec> = .None
     ignore_rects: Vec<Rect> = []
     step_id: str = ""
-    request_handoff_on_block: bool = true
 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct McpBatchStep {
-    referent: str
-    action: str
-    text: Option<str> = .None
-    redact: bool = false
-    key: Option<str> = .None
-    mods: Vec<str> = []
-    dx: Option<f64> = .None
-    dy: Option<f64> = .None
+priv struct McpRunArgs {
+    target: str
+    steps: Vec<McpStep>
+    budget: ReflexBudget = ReflexBudget {}
+    thresholds: ReflexThresholds = ReflexThresholds {}
+    model: Option<str> = .None
+    escalate: Option<str> = .None
+    quiet_ms: u64 = 200
+    idle_timeout_ms: u64 = 2500
+    include_popups: bool = true
+    return_frame: str = "on-stop"
 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct McpBatchArgs {
-    win_id: u64
-    steps: Vec<McpBatchStep>
-    expect: str
-    risk: str
-    ignore_rects: Vec<Rect> = []
-    step_id: str = ""
-    request_handoff_on_block: bool = true
+priv struct McpHandoffArgs {
+    target: str
+    reason: str
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-priv struct McpReplayArgs {
-    win_id: u64
-    plan_path: str
-    non_visual_verified: bool = false
-}
+priv const TARGETS_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-priv struct McpDoneArgs {
-    win_id: u64
-    claim: str
-    evidence_question: Option<str> = .None
-    evidence_box: Option<str> = .None
-    non_visual_verified: bool = false
-    ignore_rects: Vec<Rect> = []
-}
+priv const LOOK_SCHEMA: str = r#"{"type":"object","properties":{
+"target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
+"ask":{"type":"array","description":"Questions about what is visible, all answered in one fast decision.","items":{"type":"object","properties":{
+"name":{"type":"string","description":"Your name for the answer."},
+"kind":{"type":"string","enum":["noul","choice","box","boxes","text"],"description":"noul: probability that the answer is yes. choice: one of options. box: where one thing is. boxes: where all such things are. text: read a text."},
+"instructions":{"type":"string","description":"The question, or what to find or read, as it looks."},
+"true_criteria":{"type":"string","description":"Of noul: what yes means."},
+"false_criteria":{"type":"string","description":"Of noul: what no means."},
+"options":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"}},"required":["name","description"],"additionalProperties":false},"description":"Of choice."},
+"max":{"type":"integer","minimum":1,"default":16,"description":"Of boxes: the most to find."}
+},"required":["name","kind","instructions"],"additionalProperties":false}},
+"include_image":{"type":"boolean","default":false,"description":"Return the frame as a PNG image."},
+"include_popups":{"type":"boolean","default":true},
+"model":{"type":"string","enum":["local","small","ultra"],"description":"Instead of the server's model."}
+},"required":["target"],"additionalProperties":false}"#
 
-priv const ACT_SCHEMA: str = r#"{"type":"object","properties":{
-"win_id":{"type":"integer","minimum":1,"description":"Window ID in the argos session."},
-"referent":{"type":"string","description":"What to act on, as it looks: The blue 'Save' button at the top right. Empty for type and key into what has the focus."},
+priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
+"target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
+"steps":{"type":"array","minItems":1,"items":{"type":"object","properties":{
 "action":{"type":"string","enum":["click","double-click","move","scroll","type","key"]},
-"expect":{"type":"string","description":"What must be visible afterwards, as a yes or no question: Did the Settings dialog open?"},
-"risk":{"type":"string","enum":["safe","commit"],"description":"commit for what cannot be undone: pay, delete, submit, send, grant."},
-"text":{"type":"string","description":"Text of type. It is added at the caret."},
-"redact":{"type":"boolean","default":false,"description":"Keep the text of type away from the model, the journal and the trace."},
-"key":{"type":"string","description":"Key of key, such as Return."},
+"referent":{"type":"string","description":"What to act on, as it looks: The blue 'Save' button at the top right. Leave out for type and key into what has the focus."},
+"at":{"type":"object","properties":{"token":{"type":"string","description":"token.opaque of the frame that x and y are pixels of."},"x":{"type":"number"},"y":{"type":"number"}},"required":["token","x","y"],"additionalProperties":false,"description":"An exact point instead of a referent. Needs no model."},
+"text":{"type":"string","description":"Text of type. It is added at the caret. With a referent, that is clicked first."},
+"redact":{"type":"boolean","default":false,"description":"Keep the text of type away from the model and all records."},
+"key":{"type":"string","description":"Key of key, such as Return. With a referent, that is clicked first."},
 "mods":{"type":"array","items":{"type":"string"},"description":"Modifiers held around key: Ctrl, Shift, Alt, Super."},
 "dx":{"type":"number"},"dy":{"type":"number","description":"Of scroll. Positive is down."},
-"ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false},"description":"Window-local rectangles whose changes count for nothing: clocks, carets, spinners."},
-"step_id":{"type":"string","description":"Your name for this step. The same step with the same effect twice is refused as a loop."},
-"request_handoff_on_block":{"type":"boolean","default":true,"description":"Call a human when the step is blocked."}
-},"required":["win_id","referent","action","expect","risk"],"additionalProperties":false}"#
+"button":{"type":"string","enum":["left","right","middle"],"default":"left"},
+"clicks":{"type":"integer","minimum":1,"default":1,"description":"Of click."},
+"expect":{"type":"string","description":"What must be visible afterwards, as a yes or no question: Did the Settings dialog open? Costs a decision, so leave it out where you need no proof."},
+"repeat":{"type":"object","properties":{"until":{"type":"string","description":"What ends the repetition, as a yes or no question about the window."},"max":{"type":"integer","minimum":1,"default":8}},"required":["until"],"additionalProperties":false,"description":"Take the step again and again until something is visible, such as a scroll."},
+"ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false},"description":"Rectangles in frame pixels whose changes count for nothing: clocks, carets, spinners."},
+"step_id":{"type":"string","description":"Your name for the step."}
+},"required":["action"],"additionalProperties":false}},
+"budget":{"type":"object","properties":{"max_steps":{"type":"integer","minimum":0,"default":12},"max_decider_calls":{"type":"integer","minimum":0,"default":24},"max_wall_ms":{"type":"integer","minimum":0,"default":45000},"max_stale_retries":{"type":"integer","minimum":0,"default":2}},"additionalProperties":false},
+"thresholds":{"type":"object","properties":{"box_found_min":{"type":"number"},"box_conf_min":{"type":"number"},"postcond_min":{"type":"number"},"escalate_from":{"type":"number"}},"additionalProperties":false},
+"model":{"type":"string","enum":["local","small","ultra"],"description":"Instead of the server's model."},
+"escalate":{"type":"string","enum":["small","ultra","none"],"description":"The model that takes a second look for an unsure referent, instead of the server's."},
+"quiet_ms":{"type":"integer","minimum":0,"default":200,"description":"How long the window must stand still to count as settled."},
+"idle_timeout_ms":{"type":"integer","minimum":0,"default":2500,"description":"The longest wait for that."},
+"include_popups":{"type":"boolean","default":true},
+"return_frame":{"type":"string","enum":["on-stop","always","never"],"default":"on-stop","description":"When to return the last frame as a PNG image. on-stop: when not all steps are done."}
+},"required":["target","steps"],"additionalProperties":false}"#
 
-priv const BATCH_SCHEMA: str = r#"{"type":"object","properties":{
-"win_id":{"type":"integer","minimum":1,"description":"Window ID in the argos session."},
-"steps":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
-"referent":{"type":"string","description":"What to act on, as it looks now. Empty for type and key into what has the focus by then."},
-"action":{"type":"string","enum":["click","double-click","move","scroll","type","key"]},
-"text":{"type":"string","description":"Text of type. It is added at the caret."},
-"redact":{"type":"boolean","default":false,"description":"Keep the text of type away from the model, the journal and the trace."},
-"key":{"type":"string","description":"Key of key, such as Tab."},
-"mods":{"type":"array","items":{"type":"string"},"description":"Modifiers held around key: Ctrl, Shift, Alt, Super."},
-"dx":{"type":"number"},"dy":{"type":"number","description":"Of scroll. Positive is down."}
-},"required":["referent","action"],"additionalProperties":false}},
-"expect":{"type":"string","description":"What must be visible after all steps, as a yes or no question: Do the three fields show Ada, Lovelace and London?"},
-"risk":{"type":"string","enum":["safe","commit"],"description":"commit when any step cannot be undone: pay, delete, submit, send, grant."},
-"ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false},"description":"Window-local rectangles whose changes count for nothing: clocks, carets, spinners."},
-"step_id":{"type":"string","description":"Your name for this batch. The same batch with the same effect twice is refused as a loop."},
-"request_handoff_on_block":{"type":"boolean","default":true,"description":"Call a human when the batch is blocked."}
-},"required":["win_id","steps","expect","risk"],"additionalProperties":false}"#
-
-priv const REPLAY_SCHEMA: str = r#"{"type":"object","properties":{
-"win_id":{"type":"integer","minimum":1,"description":"Window ID in the argos session."},
-"plan_path":{"type":"string","description":"File of a plan that skybleed compile-plan wrote."},
-"non_visual_verified":{"type":"boolean","default":false,"description":"True only when you verify the plan's claim by other means, such as an exit code."}
-},"required":["win_id","plan_path"],"additionalProperties":false}"#
-
-priv const DONE_SCHEMA: str = r#"{"type":"object","properties":{
-"win_id":{"type":"integer","minimum":1,"description":"Window ID in the argos session."},
-"claim":{"type":"string","description":"What is done, as a yes or no question about the window."},
-"evidence_question":{"type":"string","description":"A text to read from the window as evidence: The order confirmation number."},
-"evidence_box":{"type":"string","description":"Something visible as evidence, as it looks: The green 'Order placed' banner."},
-"non_visual_verified":{"type":"boolean","default":false,"description":"True only when you verified the claim by other means, such as an exit code."},
-"ignore_rects":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":{"type":"integer","minimum":0},"height":{"type":"integer","minimum":0}},"required":["x","y","width","height"],"additionalProperties":false}}
-},"required":["win_id","claim"],"additionalProperties":false}"#
+priv const HANDOFF_SCHEMA: str = r#"{"type":"object","properties":{
+"target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
+"reason":{"type":"string","description":"What the human is to do."}
+},"required":["target","reason"],"additionalProperties":false}"#
 
 priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
-    let act_tool = mcp.Tool.new(
-        "act",
-        "Do one step in a window and verify it. Outcomes: Advanced (expect is met), NoEffect (referent not found or nothing changed), Unexpected (something else happened, or a modal or loading page was in the way), Blocked (a human must act), Stale (the window changed first, nothing was done). Nothing is retried for you.",
-        mcp.Schema.parse(ACT_SCHEMA)?,
+    let targets_tool = mcp.Tool.new(
+        "desktop_targets", "List the windows that can be acted on, and what the desktop can do.", mcp.Schema.parse(TARGETS_SCHEMA)?,
     )
-    let batch_tool = mcp.Tool.new(
-        "act_batch",
-        "Do up to 8 steps in a window at one go and verify them together, such as filling in a form. All referents must be visible before the first step. Outcomes are those of act. applied_count counts input events; type into a referent takes two.",
-        mcp.Schema.parse(BATCH_SCHEMA)?,
+    let look_tool = mcp.Tool.new(
+        "desktop_look",
+        "Capture a window. Returns a frame token for 'at', on request the image, and typed answers to questions about it.",
+        mcp.Schema.parse(LOOK_SCHEMA)?,
     )
-    let replay_tool = mcp.Tool.new(
-        "replay_plan",
-        "Take the verified steps of a stored plan again, and verify its claim. Stops at the first step that does not advance and names it in failed_at. A verified claim ends the task and renews the budgets.",
-        mcp.Schema.parse(REPLAY_SCHEMA)?,
+    let run_tool = mcp.Tool.new(
+        "desktop_run",
+        "Take planned steps in a window at full speed. Steps up to the next one with expect, repeat or at go out in one burst: all their referents are found before the first step and must not move meanwhile, such as the fields of a form. A referent that only shows up after an earlier step is looked for again then. Stops at the first step that does not work, with a status (Done, TargetNotFound, LowConfidence, NoEffect, LoopDetected, StaleExhausted, BudgetExhausted, TargetLost, Locked). The steps before completed_steps are complete; input_committed tells whether the input at stopped_at was applied (None, Partial, All), so go on from there and do not repeat applied input.",
+        mcp.Schema.parse(RUN_SCHEMA)?,
     )
-    let done_tool = mcp.Tool.new(
-        "verify_done",
-        "Verify that a task is done. Needs visible evidence through evidence_box or evidence_question, or your own check through non_visual_verified. A verified claim ends the task and renews the budgets.",
-        mcp.Schema.parse(DONE_SCHEMA)?,
+    let handoff_tool = mcp.Tool.new(
+        "desktop_handoff", "Hand a window to a human. Nothing else ever does that.", mcp.Schema.parse(HANDOFF_SCHEMA)?,
     )
     mcp.Catalog.new(tools: [
-        act_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
-        batch_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
-        replay_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
-        done_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
+        targets_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
+        look_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
+        run_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
+        handoff_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
     ])?
 }
 
 priv fn mcp_session() -> mcp.Session fails { mcp.Error } {
     let settings = mcp.Session.Config {
-        instructions: .Some("skybleed does single verified steps in the windows of one argos session. Describe what you see, one act or act_batch at a time, and finish with verify_done."),
+        instructions: .Some("skybleed acts in the windows of a desktop by how things look. You plan; desktop_run takes as many steps at one go as you can foresee. Put expect only on the steps whose effect you must be sure of."),
         ..mcp.Session.Config.new("skybleed", version())
     }
     mcp.Session.new(move settings, mcp_catalog()?)?
 }
 
 /// Answers `event` when it is a tool call.
-priv fn answer_mcp_event(mut state: ExecutorState, trace_path: Option<str>, mut session: mcp.Session, move event: mcp.Event)
-    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+priv fn answer_mcp_event(setup: McpSetup, mut session: mcp.Session, move event: mcp.Event)
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
 {
     if move event is .CallTool(call) {
-        let result = run_mcp_tool(mut state, trace_path, call.name, call.arguments_raw)
+        let result = run_mcp_tool(setup, call.name, call.arguments_raw)
         // A cancelled call is owed no reply.
         let _ = session.reply_tool(call.id, move result)
     }
 }
 
 /// Runs one tool. Every failure is a result the model can read, never a protocol error.
-priv fn run_mcp_tool(mut state: ExecutorState, trace_path: Option<str>, name: str, args: str) -> mcp.Tool.Result
-    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+priv fn run_mcp_tool(setup: McpSetup, name: str, args: str) -> mcp.Tool.Result
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
 {
-    // The client thinks between its calls, and that time is not ours.
-    state.started_ms = monotonic_ms()
     try {
         match name {
-            "act" => mcp_act(mut state, trace_path, decode_args(args)?)?
-            "act_batch" => mcp_act_batch(mut state, trace_path, decode_args(args)?)?
-            "replay_plan" => mcp_replay(mut state, trace_path, decode_args(args)?)?
-            "verify_done" => mcp_done(mut state, decode_args(args)?)?
+            "desktop_targets" => {
+                let _: McpTargetsArgs = decode_args(args)?
+                mcp.Tool.Result.structured(desktop_targets()?)?
+            }
+            "desktop_look" => mcp_look(setup, decode_args(args)?)?
+            "desktop_run" => mcp_run(setup, decode_args(args)?)?
+            "desktop_handoff" => {
+                let a: McpHandoffArgs = decode_args(args)?
+                mcp.Tool.Result.structured(desktop_handoff(TargetId { value: a.target.clone() }, a.reason)?)?
+            }
             _ => mcp.Tool.Result.error("unknown tool '$name'")
         }
     } catch {
-        SkybleedError.BudgetExhausted { detail } => {
-            state.steps_used = 0
-            state.decider_calls_used = 0
-            mcp.Tool.Result.error("budget exhausted: $detail. Nothing more is done for this task; another call begins a new one.")
-        }
         mcp.Error { message, .. } => mcp.Tool.Result.error(message.clone())
         e => mcp.Tool.Result.error(error_text(e))
     }
 }
 
-priv fn mcp_act(mut state: ExecutorState, trace_path: Option<str>, a: McpActArgs) -> mcp.Tool.Result
-    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
-    fails { SkybleedError, mcp.Error }
+priv fn mcp_look(setup: McpSetup, a: McpLookArgs) -> mcp.Tool.Result
+    needs { Desktop, Decider, std.sys.Clock }
+    fails { ReflexError, mcp.Error }
 {
-    let action = build_action(ActionParts {
-        kind: a.action.clone(), text: a.text.clone(), redact: a.redact, key: a.key.clone(), mods: a.mods.clone(), dx: a.dx, dy: a.dy,
+    let ask: Vec<NamedQuestion> = []
+    for q in a.ask {
+        ask.push(NamedQuestion { name: q.name.clone(), question: build_question(q)? })
+    }
+    let result = desktop_look(DesktopLookRequest {
+        target: TargetId { value: a.target.clone() },
+        ask,
+        include_image: a.include_image,
+        include_popups: a.include_popups,
+        model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
     })?
-    let (_, trace) = act(mut state, ActRequest {
-        win_id: a.win_id,
-        step_id: a.step_id.clone(),
-        referent: a.referent.clone(),
-        action,
-        expect: a.expect.clone(),
-        risk: parse_risk(a.risk)?,
-        ignore_rects: a.ignore_rects.clone(),
-        request_handoff_on_block: a.request_handoff_on_block,
-    })?
-    report_step(trace_path, trace, ActReport.of(trace))?
+    let png = std.mem.replace(mut result.image_png_base64, .None)
+    with_image(mcp.Tool.Result.structured(result)?, png)
 }
 
-priv fn mcp_act_batch(mut state: ExecutorState, trace_path: Option<str>, a: McpBatchArgs) -> mcp.Tool.Result
-    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
-    fails { SkybleedError, mcp.Error }
+priv fn mcp_run(setup: McpSetup, a: McpRunArgs) -> mcp.Tool.Result
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { ReflexError, mcp.Error }
 {
-    let steps: Vec<BatchStep> = []
-    for s in a.steps {
-        let action = build_action(ActionParts {
-            kind: s.action.clone(), text: s.text.clone(), redact: s.redact, key: s.key.clone(), mods: s.mods.clone(), dx: s.dx, dy: s.dy,
-        })?
-        steps.push(BatchStep { referent: s.referent.clone(), action })
+    let steps: Vec<ReflexStep> = []
+    for i in 0..a.steps.len() {
+        steps.push(build_step(a.steps[i]) catch {
+            ReflexError.InvalidInput { detail } => fail invalid("step $i: $detail")
+            _ => ?
+        })
     }
-    let (result, trace) = traced_batch(mut state, ActBatchRequest {
-        win_id: a.win_id,
-        step_id: a.step_id.clone(),
+    let result = desktop_run(DesktopRunRequest {
+        target: TargetId { value: a.target.clone() },
         steps,
-        expect: a.expect.clone(),
-        risk: parse_risk(a.risk)?,
-        ignore_rects: a.ignore_rects.clone(),
-        request_handoff_on_block: a.request_handoff_on_block,
+        budget: a.budget,
+        thresholds: a.thresholds,
+        default_model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
+        escalate_model: if a.escalate is .Some(m) { parse_escalate(m)? } else { setup.escalate },
+        quiet_ms: a.quiet_ms,
+        idle_timeout_ms: a.idle_timeout_ms,
+        include_popups: a.include_popups,
+        return_frame: parse_return_frame(a.return_frame)?,
+        journal_path: setup.journal.clone(),
     })?
-    report_step(trace_path, trace, result)?
+    let png = std.mem.replace(mut result.last_frame_png_base64, .None)
+    with_image(mcp.Tool.Result.structured(result)?, png)
 }
 
-/// Writes the trace of a step and returns its `report`.
-priv fn report_step<R: std.Json>(trace_path: Option<str>, trace: ActTrace, report: R) -> mcp.Tool.Result
-    needs { std.sys.Fs }
-    fails { mcp.Error }
-{
-    if trace_path is .Some(path) {
-        append_trace(path, trace) catch {
-            // The step stands, so the client must learn of it all the same.
-            e => return mcp.Tool.Result.error("the step came to ${std.json.encode(report)}, but its trace was not written to '$path': ${e.kind.message()}")
-        }
+/// `result` with `png` as an image that the client can see, where the text of it would only cost tokens.
+priv fn with_image(move result: mcp.Tool.Result, png: Option<str>) -> mcp.Tool.Result {
+    if png is .Some(data) {
+        result.content.push(.Image { data_base64: data.clone(), mime_type: "image/png" })
     }
-    mcp.Tool.Result.structured(report)?
+    result
 }
 
-priv fn mcp_replay(mut state: ExecutorState, trace_path: Option<str>, a: McpReplayArgs) -> mcp.Tool.Result
-    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
-    fails { SkybleedError, mcp.Error }
-{
-    let result = replay_plan(mut state, a.win_id, load_plan(a.plan_path)?, trace_path, a.non_visual_verified)?
-    if result.done is .Some(done) && done.verified {
-        state = ExecutorState.new(state.thresholds, state.budget)
+priv fn build_question(q: McpAsk) -> Question fails { ReflexError } {
+    let instructions = q.instructions.clone()
+    match q.kind {
+        "noul" => .Noul { instructions, true_criteria: q.true_criteria.clone(), false_criteria: q.false_criteria.clone() }
+        "choice" => .Choice { instructions, options: q.options.clone() }
+        "box" => .Box { instructions }
+        "boxes" => .Boxes { instructions, max: q.max }
+        "text" => .Text { instructions }
+        _ => fail invalid("question '${q.name}': unknown kind '${q.kind}', expected noul, choice, box, boxes or text")
     }
-    mcp.Tool.Result.structured(result)?
 }
 
-priv fn mcp_done(mut state: ExecutorState, a: McpDoneArgs) -> mcp.Tool.Result
-    needs { ArgosTransport, Decider, std.sys.Clock }
-    fails { SkybleedError, mcp.Error }
-{
-    let result = verify_done(mut state, DoneRequest {
-        win_id: a.win_id,
-        claim: a.claim.clone(),
-        evidence_question: a.evidence_question.clone(),
-        evidence_box: a.evidence_box.clone(),
-        non_visual_verified: a.non_visual_verified,
-        ignore_rects: a.ignore_rects.clone(),
-    })?
-    if result.verified {
-        state = ExecutorState.new(state.thresholds, state.budget)
+priv fn build_step(s: McpStep) -> ReflexStep fails { ReflexError } {
+    ReflexStep {
+        step_id: s.step_id.clone(),
+        referent: s.referent.clone(),
+        action: build_action(s)?,
+        at: if s.at is .Some(p) { .Some(DirectPoint { token: FrameToken { opaque: p.token.clone() }, x: p.x, y: p.y }) } else { .None },
+        expect: s.expect.clone(),
+        repeat: s.repeat.clone(),
+        ignore_rects: s.ignore_rects.clone(),
     }
-    mcp.Tool.Result.structured(result)?
 }
 
-priv fn decode_args<A: std.Json>(args: str) -> A fails { SkybleedError } {
+/// The action that `s` spells. A part that its kind has no use for fails, since the caller meant something by it.
+priv fn build_action(s: McpStep) -> Action fails { ReflexError } {
+    let kind = s.action.clone()
+    if kind != "type" && (s.text is .Some(_) || s.redact) {
+        fail invalid("'$kind' takes no text")
+    }
+    if kind != "key" && (s.key is .Some(_) || !s.mods.is_empty()) {
+        fail invalid("'$kind' takes no key and no mods")
+    }
+    if kind != "scroll" && (s.dx is .Some(_) || s.dy is .Some(_)) {
+        fail invalid("'$kind' takes no dx and no dy")
+    }
+    if !(kind is "click" | "double-click") && s.button is .Some(_) {
+        fail invalid("'$kind' takes no button")
+    }
+    if kind != "click" && s.clicks is .Some(_) {
+        fail invalid("'$kind' takes no clicks")
+    }
+    match kind {
+        "click" => .Click { button: s.button.clone() ?? "left", clicks: s.clicks ?? 1 }
+        "double-click" => .DoubleClick { button: s.button.clone() ?? "left" }
+        "move" => .Move
+        "scroll" => .Scroll { dx: s.dx ?? 0.0, dy: s.dy ?? 0.0 }
+        "type" => .Type { text: s.text.clone() ?? "", redact: s.redact }
+        "key" => .Key { key: s.key.clone() ?? "", mods: s.mods.clone() }
+        _ => fail invalid("unknown action '$kind', expected click, double-click, move, scroll, type or key")
+    }
+}
+
+priv fn decode_args<A: std.Json>(args: str) -> A fails { ReflexError } {
     std.json.decode<A>(args) catch { bad => fail invalid(bad.format()) }
 }
 
 /// Serves MCP on standard input and output until the client closes them.
-pub fn run_mcp_stdio(trace_path: Option<str>)
-    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, ArgosTransport, Decider }
+pub fn run_mcp_stdio(setup: McpSetup)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, Desktop, Decider }
     fails { mcp.Error, mcp.stdio.Error }
 {
-    let state = ExecutorState.new(Thresholds {}, Budget {})
     let session = mcp_session()?
     let runner = mcp.stdio.Runner.new()
     while runner.next(mut session)? is .Some(event) {
-        answer_mcp_event(mut state, trace_path, mut session, move event)
+        answer_mcp_event(setup, mut session, move event)
     }
 }

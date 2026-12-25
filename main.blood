@@ -1,5 +1,5 @@
-/// The `skybleed` program: takes verified steps in a window of an argos session, verifies that a task is done, keeps
-/// and replays plans, or serves all that to MCP clients.
+/// The `skybleed` program: looks at the windows of an argos session, takes planned steps in them, or serves that to MCP
+/// clients.
 namespace skybleed
 
 priv const EXIT_FAILURE: u8 = 1
@@ -9,7 +9,7 @@ pub fn version() -> str {
     "0.0.1"
 }
 
-/// Exits 0 when the step advanced, the claim is verified, or the plan is written or completed, 1 when not or on a failure, 2 on bad usage.
+/// Exits 0 on success, 1 when a run stopped before its last step or on a failure, 2 on bad usage.
 pub fn main() -> u8
     needs {
         std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Unix, std.sys.Net,
@@ -29,82 +29,63 @@ pub fn main() -> u8
             return EXIT_USAGE
         }
     }
-    let (socket, endpoint) = match command {
-        .Act { socket, endpoint, .. } | .ActBatch { socket, endpoint, .. } | .Replay { socket, endpoint, .. }
-            | .Mcp { socket, endpoint, .. } => (socket.clone(), endpoint.clone())
-        .Done { socket, .. } => (socket.clone(), LIQUID_ENDPOINT.clone())
-        // This one needs neither a session nor a key.
-        .CompilePlan { name, traces, out, done_claim, done_evidence_box } => {
-            return write_plan(name, traces, out, done_claim, done_evidence_box)
-        }
+    let (socket, access) = match command {
+        .Look { socket, access, .. } | .Run { socket, access, .. } | .Mcp { socket, access, .. } => (socket.clone(), access.clone())
+        .Targets { socket } | .Handoff { socket, .. } | .Conformance { socket, .. } => (socket.clone(), ModelAccess {})
+        .Journal { path } => return print_journal(path)
     }
-    let .Some(api_key) = liquid_api_key_from_env() else { return report_failure(.Decider { err: .MissingApiKey }) }
+    // Only a question to a hosted model needs the key, so a missing one fails there.
+    let api_key = liquid_api_key_from_env() ?? ""
+    // The client refuses plain HTTP and local addresses unless told otherwise.
+    let nearby = is_loopback(access.endpoint) || (access.local_endpoint is .Some(local) && is_loopback(local))
+    let reach = http.ClientReactorConfig.default().with_allow_http(nearby).with_allow_private_ips(nearby)
     provide {
-        std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()), bwl.ScmSys,
-        Decider.Liquid(api_key, endpoint)
+        std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(reach), bwl.ScmSys,
+        Decider.Tiered(access.local_endpoint, api_key, access.endpoint)
     } {
-        run_on(socket, command)
-    }
-}
-
-/// Runs `command` on the session whose `agent.sock` is `socket`.
-priv fn run_on(socket: str, command: CliCommand) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, bwl.ScmSys, Decider }
-{
-    match move (try ArgosLink.open(socket)) {
-        .Ok(link) => provide { ArgosTransport.Live(move link) } { run_command(command) }
-        .Err(e) => report_failure(.Argos { err: e.clone() })
+        match move (try ArgosLink.open(socket)) {
+            .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos } { run_command(command) }
+            .Err(e) => report_failure(.Desktop { err: desktop_failed(e) })
+        }
     }
 }
 
 priv fn run_command(command: CliCommand) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ArgosTransport, Decider }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Desktop, Decider }
 {
     try {
         match command {
-            .Act { request, trace: trace_path, .. } => {
-                let state = ExecutorState.new(Thresholds {}, Budget {})
-                let (outcome, trace) = act(mut state, request)?
-                let status = if outcome is .Advanced { .. } { 0 } else { EXIT_FAILURE }
-                let printed = print_out("${std.json.encode(ActReport.of(trace))}\n", status)
-                if trace_path is .Some(path) {
-                    append_trace(path, trace)?
-                }
-                printed
+            .Targets { .. } => print_json(desktop_targets()?, 0)
+            .Look { target, image, ask_json, model, .. } => {
+                let ask: Vec<NamedQuestion> = if ask_json is .Some(path) { load_json(path)? } else { [] }
+                print_json(desktop_look(DesktopLookRequest { target: target.clone(), ask, include_image: image, model })?, 0)
             }
-            .ActBatch { trace: trace_path, win_id, steps_json, expect, risk, .. } => {
-                let request = ActBatchRequest { win_id, steps: load_batch_steps(steps_json)?, expect: expect.clone(), risk }
-                let state = ExecutorState.new(Thresholds {}, Budget {})
-                let .Some(path) = trace_path else { return print_batch(act_batch(mut state, request)?) }
-                let (result, trace) = traced_batch(mut state, request)?
-                let printed = print_batch(result)
-                append_trace(path, trace)?
-                printed
+            .Run { target, steps_json, journal, model, escalate, return_frame, .. } => {
+                let result = desktop_run(DesktopRunRequest {
+                    target: target.clone(),
+                    steps: load_json(steps_json)?,
+                    default_model: model,
+                    escalate_model: escalate,
+                    return_frame,
+                    journal_path: journal.clone(),
+                })?
+                print_json(result, if result.status is .Done { 0 } else { EXIT_FAILURE })
             }
-            .Replay { trace: trace_path, win_id, plan: plan_path, non_visual_verified, .. } => {
-                let plan = load_plan(plan_path)?
-                let state = ExecutorState.new(Thresholds {}, Budget {})
-                let result = replay_plan(mut state, win_id, plan, trace_path, non_visual_verified)?
-                print_out("${std.json.encode(result)}\n", if result.completed { 0 } else { EXIT_FAILURE })
+            .Handoff { target, reason, .. } => {
+                let result = desktop_handoff(target, reason)?
+                print_json(result, if result.handed_off { 0 } else { EXIT_FAILURE })
             }
-            .CompilePlan { name, traces, out, done_claim, done_evidence_box } => {
-                write_plan(name, traces, out, done_claim, done_evidence_box)
+            .Conformance { target, .. } => {
+                verify_desktop_conformance(target) catch { e => fail ReflexError.Desktop { err: e } }
+                print_out("'${target.value}' conforms\n", 0)
             }
-            .Done { request, .. } => {
-                let state = ExecutorState.new(Thresholds {}, Budget {})
-                let result = verify_done(mut state, request)?
-                print_out("${std.json.encode(result)}\n", if result.verified { 0 } else { EXIT_FAILURE })
-            }
-            .Mcp { trace: trace_path, .. } => {
-                run_mcp_stdio(trace_path)?
+            .Mcp { setup, .. } => {
+                run_mcp_stdio(setup)?
                 0
             }
+            .Journal { path } => print_journal(path)
         }
     } catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("skybleed: cannot write the trace to '$path': ${kind.message()}")
-            EXIT_FAILURE
-        }
         mcp.Error { message, .. } | mcp.stdio.Error { message, .. } => {
             std.sys.Stdio.eprintln("skybleed: $message")
             EXIT_FAILURE
@@ -113,27 +94,20 @@ priv fn run_command(command: CliCommand) -> u8
     }
 }
 
-priv fn print_batch(result: ActBatchResult) -> u8 needs { std.sys.Stdio } {
-    print_out("${std.json.encode(result)}\n", if result.outcome is .Advanced { .. } { 0 } else { EXIT_FAILURE })
-}
-
-/// Compiles the traces at `traces` to a plan at `out`, and tells how many of them it took.
-priv fn write_plan(name: str, traces: str, out: str, done_claim: Option<str>, done_evidence_box: Option<str>) -> u8
-    needs { std.sys.Stdio, std.sys.Fs }
-{
-    try {
-        let recorded = load_traces(traces)?
-        let plan = compile_plan_from_traces(name, recorded, done_claim, done_evidence_box)?
-        save_plan(out, plan)?
-        print_out("plan '$name': ${plan.steps.len()} steps of ${recorded.len()} traces\n", 0)
-    } catch {
-        e => report_failure(e)
+priv fn print_journal(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    match (try journal_summary(path)) {
+        .Ok(text) => print_out(text, 0)
+        .Err(e) => report_failure(e)
     }
 }
 
-priv fn report_failure(e: SkybleedError) -> u8 needs { std.sys.Stdio } {
+priv fn report_failure(e: ReflexError) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("skybleed: ${error_text(e)}")
     EXIT_FAILURE
+}
+
+priv fn print_json<T: std.Json>(value: T, status: u8) -> u8 needs { std.sys.Stdio } {
+    print_out("${std.json.encode(value)}\n", status)
 }
 
 /// Prints `text` and returns `status`, or a failure when nobody could read it.

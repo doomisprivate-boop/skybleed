@@ -1,0 +1,377 @@
+/// [[Desktop]] over an argos session: every window is a target, and a token names the damage `seq` of its window.
+///
+/// Points and rectangles of [[Desktop]] are pixels of a frame, those of [[ArgosTransport]] are window-local. The two
+/// differ by the frame's origin, which popups can move.
+namespace skybleed
+
+/// `ArgosError.rpc_code` of the errors that mean something here.
+priv const WINDOW_NOT_FOUND: i64 = -32001
+priv const INVALID_PARAMS: i64 = -32602
+
+/// How many of a window's last frames are kept to compare with.
+priv const KEPT_FRAMES: u64 = 4
+
+/// How near to a guarded rectangle a change may not come.
+priv const GUARD_MARGIN: i64 = 16
+
+/// At most one pixel in so many may change for the change to be noise: 2%.
+priv const NOISE_DENOM: u64 = 50
+
+/// A frame that was handed out, and how it was asked for.
+priv struct KeptFrame {
+    raw: RawFrame
+    include_popups: bool
+}
+
+/// The last frames of each window, the latest last.
+priv struct RecentFrames {
+    windows: Map<u64, Vec<KeptFrame>>
+}
+
+/// Where the pixels of a frame lie, and how many there are.
+@derive(Copy)
+priv struct FramePlace {
+    origin_x: i32
+    origin_y: i32
+    area: u64
+}
+
+/// The windows of the session behind [[ArgosTransport]].
+pub layer DesktopArgos(): Desktop needs { ArgosTransport } {
+    let recent: std.sync.Shared<std.sync.Mutex<RecentFrames>> = no_frames()
+
+    fn caps() -> DesktopCaps {
+        DesktopCaps {
+            freshness: .Atomic,
+            capture: .WindowBuffer,
+            damage: .CompositorSeq,
+            seat: .PerTarget,
+            popups: .Composited,
+            max_concurrent_targets: 64,
+        }
+    }
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } {
+        let windows = ArgosTransport.list_windows() catch { e => fail desktop_failed(e) }
+        recent.with_mutex(|mut r: RecentFrames| -> () { r.retain(windows) })
+        [target_info(w) for w in windows]
+    }
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        let win_id = window_of(target)?
+        let raw = ArgosTransport.read_frame(win_id, include_popups) catch { e => fail desktop_failed(e) }
+        recent.with_mutex(|mut r: RecentFrames| -> () { r.keep(raw, include_popups) })
+        DesktopFrame { token: frame_token(win_id, raw.damage_seq), width: raw.width, height: raw.height, rgba: move raw.rgba }
+    }
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled
+        fails { DesktopError }
+    {
+        let win_id = window_of(target)?
+        let seq = seq_of(win_id, since)?
+        settle_window(recent, win_id, seq, quiet_ms, timeout_ms, ignore) catch { e => fail desktop_failed(e) }
+    }
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome
+        fails { DesktopError }
+    {
+        let win_id = window_of(target)?
+        let seq = seq_of(win_id, basis)?
+        act_on_window(recent, win_id, seq, events, guard) catch {
+            ArgosClientError.Rpc { code, message } if code == WINDOW_NOT_FOUND => .TargetLost { applied: 0, why: message.clone() }
+            e => fail desktop_failed(e)
+        }
+    }
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } {
+        let win_id = window_of(target)?
+        ArgosTransport.handoff_request(win_id, reason) catch { e => fail desktop_failed(e) }
+    }
+}
+
+priv fn no_frames() -> std.sync.Shared<std.sync.Mutex<RecentFrames>> {
+    std.sync.Shared.new_mutex(RecentFrames { windows: Map.new() })
+}
+
+/// [[Desktop.settle]] of window `win_id` since `seq`.
+priv fn settle_window(
+    recent: std.sync.Shared<std.sync.Mutex<RecentFrames>>,
+    win_id: u64,
+    seq: u64,
+    quiet_ms: u64,
+    timeout_ms: u64,
+    ignore: Vec<Rect>,
+) -> Settled
+    needs { ArgosTransport }
+    fails { ArgosClientError }
+{
+    let known = recent.with_mutex(|mut r: RecentFrames| -> Option<FramePlace> { r.place(win_id, seq) })
+    let place = known ?? place_of(ArgosTransport.read_frame(win_id, true)?)
+    let idle = ArgosTransport.wait_idle(win_id, quiet_ms, timeout_ms, [place.to_window(r) for r in ignore])?
+    let damage = ArgosTransport.damage_rects(win_id, seq)?
+    let changed = [place.to_frame(r) for r in damage.rects]
+    Settled {
+        quiet: idle.idle,
+        token: frame_token(win_id, damage.seq),
+        changed_rects: [c for c in changed if !ignore.any(|i| rect_holds(i, c))],
+        damage_overflow: damage.overflowed,
+        ignored_updates: idle.ignored_commits,
+    }
+}
+
+/// [[Desktop.act]] on window `win_id` as it was at `seq`.
+priv fn act_on_window(
+    recent: std.sync.Shared<std.sync.Mutex<RecentFrames>>,
+    win_id: u64,
+    seq: u64,
+    events: Vec<DesktopEvent>,
+    guard: InputGuard,
+) -> InputOutcome
+    needs { ArgosTransport }
+    fails { ArgosClientError }
+{
+    let known = recent.with_mutex(|mut r: RecentFrames| -> Option<FramePlace> { r.place(win_id, seq) })
+    // argos counts from the corner of the window with its popups, and the transport takes that from the last frame.
+    let aligned = recent.with_mutex(|mut r: RecentFrames| -> bool { r.last_had_popups(win_id) })
+    let place = if known is .Some(p) && aligned {
+        p
+    } else {
+        let now = place_of(ArgosTransport.read_frame(win_id, true)?)
+        known ?? now
+    }
+    let expected: Option<u64> = if guard is .None { .None } else { .Some(seq) }
+    let sent = ArgosTransport.input_batch(win_id, place.batch(events, expected), true)?
+    if sent is .Stale { applied: 0, actual_seq, .. } && guard is .Region { rects, ignore } {
+        let watch = GuardedRegion { rects: [padded(r) for r in rects], ignore: ignore.clone() }
+        let rebased = damage_clears(win_id, seq, actual_seq, place, watch)?
+        if rebased is .None {
+            let popups = recent.with_mutex(|mut r: RecentFrames| -> Option<bool> { r.popups_of(win_id, seq) })
+            if popups is .Some(include_popups) {
+                let fresh = ArgosTransport.read_frame(win_id, include_popups)?
+                rebased = recent.with_mutex(|mut r: RecentFrames| -> Option<u64> { r.pixels_clear(seq, actual_seq, fresh, watch) })
+            }
+        }
+        if rebased is .Some(fresh_seq) {
+            sent = ArgosTransport.input_batch(win_id, place.batch(events, .Some(fresh_seq)), true)?
+        }
+    }
+    match sent {
+        .Applied { applied, seq: now, .. } => .Applied {
+            applied, proof: if guard is .None { .Unchecked } else { .Atomic }, now: frame_token(win_id, now),
+        }
+        .Stale { applied, actual_seq, .. } => {
+            // What was applied must be told even when the damage cannot be.
+            let changed: Vec<Rect> = match (try ArgosTransport.damage_rects(win_id, seq)) {
+                .Ok(damage) => [place.to_frame(r) for r in damage.rects]
+                .Err(_) => []
+            }
+            .Stale { applied, changed, now: frame_token(win_id, actual_seq) }
+        }
+        .HumanLocked => .Locked { applied: 0, reason: "human control locked" }
+    }
+}
+
+/// `e` as [[Desktop]] tells it.
+priv fn desktop_failed(e: ArgosClientError) -> DesktopError {
+    match e {
+        .Io { detail } => .Io { detail: "argos: $detail" }
+        .Protocol { detail } => .Protocol { detail: "argos broke the protocol: $detail" }
+        .Rpc { code, message } => {
+            let detail = "argos refused: $message ($code)"
+            if code == WINDOW_NOT_FOUND {
+                .NotFound { detail }
+            } else if code == INVALID_PARAMS {
+                .Unsupported { detail }
+            } else {
+                .Protocol { detail }
+            }
+        }
+    }
+}
+
+priv fn target_info(w: ArgosWindowInfo) -> TargetInfo {
+    TargetInfo {
+        id: TargetId { value: "win:${w.win_id}" },
+        app_id: w.app_id.clone(),
+        title: w.title.clone(),
+        width: w.width,
+        height: w.height,
+        focused: w.focused,
+    }
+}
+
+/// The window that `target` names, as `win:ID` or only `ID`.
+priv fn window_of(target: TargetId) -> u64 fails { DesktopError } {
+    let name = target.value.clone()
+    let digits = if name.starts_with("win:") { name[4..name.len()].clone() } else { name.clone() }
+    std.num.parse_u64(digits) catch { _ => fail .NotFound { detail: "no window is named '$name'" } }
+}
+
+priv fn frame_token(win_id: u64, seq: u64) -> FrameToken {
+    FrameToken { opaque: "argos:$win_id:$seq" }
+}
+
+/// The damage `seq` in a token of window `win_id`.
+priv fn seq_of(win_id: u64, token: FrameToken) -> u64 fails { DesktopError } {
+    let start = "argos:$win_id:"
+    if !token.opaque.starts_with(start) {
+        fail .InvalidToken { detail: "'${token.opaque}' is no token of window $win_id" }
+    }
+    std.num.parse_u64(token.opaque[start.len()..token.opaque.len()]) catch {
+        _ => fail .InvalidToken { detail: "'${token.opaque}' names no frame" }
+    }
+}
+
+priv fn place_of(raw: RawFrame) -> FramePlace {
+    FramePlace { origin_x: raw.origin_x, origin_y: raw.origin_y, area: raw.width.to_u64() * raw.height.to_u64() }
+}
+
+/// `v + by`, stopped at the limits of the type.
+priv fn shifted(v: i32, by: i64) -> i32 {
+    std.num.clamp(v.to_i64() + by, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+priv fn FramePlace.to_window(p: FramePlace, r: Rect) -> Rect {
+    Rect { x: shifted(r.x, p.origin_x.to_i64()), y: shifted(r.y, p.origin_y.to_i64()), ..r }
+}
+
+priv fn FramePlace.to_frame(p: FramePlace, r: Rect) -> Rect {
+    Rect { x: shifted(r.x, -p.origin_x.to_i64()), y: shifted(r.y, -p.origin_y.to_i64()), ..r }
+}
+
+/// `events` in window-local points. Only the first tells the `seq` it is meant for: argos applies a batch at one go, and
+/// no client draws in between.
+priv fn FramePlace.batch(p: FramePlace, events: Vec<DesktopEvent>, seq: Option<u64>) -> Vec<BatchInput> {
+    let (left, top) = (p.origin_x.to_f64(), p.origin_y.to_f64())
+    let batch: Vec<BatchInput> = []
+    for event in events {
+        let expect_seq: Option<u64> = if batch.is_empty() { seq } else { .None }
+        batch.push(match event {
+            .Click { x, y, button, clicks } => .Click { x: x + left, y: y + top, button: button.clone(), clicks, expect_seq }
+            .Move { x, y } => .Move { x: x + left, y: y + top, expect_seq }
+            .Scroll { x, y, dx, dy } => .Scroll { x: x + left, y: y + top, dx, dy, expect_seq }
+            .Type { text, redact } => .Type { text: text.clone(), redact, expect_seq }
+            .Key { key, mods } => .Key { key: key.clone(), mods: mods.clone(), expect_seq }
+        })
+    }
+    batch
+}
+
+// Telling noise from a change.
+
+/// What must not have changed, in pixels of the frame. Without `rects` that is everything but `ignore`.
+priv struct GuardedRegion {
+    /// With their margin.
+    rects: Vec<Rect>
+    ignore: Vec<Rect>
+}
+
+priv fn padded(r: Rect) -> Rect {
+    let margin = (2 * GUARD_MARGIN).to_u32()
+    Rect {
+        x: shifted(r.x, -GUARD_MARGIN),
+        y: shifted(r.y, -GUARD_MARGIN),
+        width: r.width.saturating_add(margin),
+        height: r.height.saturating_add(margin),
+    }
+}
+
+/// The `seq` that input meant for `seq` can go to instead, when all damage since is noise.
+priv fn damage_clears(win_id: u64, seq: u64, actual_seq: u64, place: FramePlace, guarded: GuardedRegion) -> Option<u64>
+    needs { ArgosTransport }
+    fails { ArgosClientError }
+{
+    let damage = ArgosTransport.damage_rects(win_id, seq)?
+    if damage.overflowed || damage.seq < actual_seq {
+        return .None
+    }
+    let dirty: u64 = 0
+    for damaged in damage.rects {
+        let r = place.to_frame(damaged)
+        if guarded.ignore.any(|i| rect_holds(i, r)) {
+            continue
+        }
+        if guarded.rects.is_empty() || guarded.rects.any(|g| rects_meet(g, r)) {
+            return .None
+        }
+        dirty = dirty.saturating_add(r.width.to_u64() * r.height.to_u64())
+    }
+    if dirty.saturating_mul(NOISE_DENOM) <= place.area { .Some(damage.seq) } else { .None }
+}
+
+/// Whether `after` shows what `before` did, but for noise.
+priv fn only_noise(before: RawFrame, after: RawFrame, guarded: GuardedRegion) -> bool {
+    if (before.width, before.height, before.origin_x, before.origin_y) != (after.width, after.height, after.origin_x, after.origin_y) {
+        return false
+    }
+    let stride = before.width.to_u64() * 4
+    let most = before.width.to_u64() * before.height.to_u64() / NOISE_DENOM
+    let dirty: u64 = 0
+    for y in 0..before.height {
+        let start = y.to_u64() * stride
+        let old = before.rgba[start..start + stride]
+        let new = after.rgba[start..start + stride]
+        if old == new {
+            continue
+        }
+        for x in 0..before.width {
+            let at = x.to_u64() * 4
+            if old[at] == new[at] && old[at + 1] == new[at + 1] && old[at + 2] == new[at + 2] && old[at + 3] == new[at + 3] {
+                continue
+            }
+            let pixel = Rect { x: x.to_i32(), y: y.to_i32(), width: 1, height: 1 }
+            if guarded.ignore.any(|i| rects_meet(i, pixel)) {
+                continue
+            }
+            dirty += 1
+            if dirty > most || guarded.rects.is_empty() || guarded.rects.any(|g| rects_meet(g, pixel)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// The frames kept to compare with.
+
+priv fn RecentFrames.keep(mut r: RecentFrames, raw: RawFrame, include_popups: bool) {
+    let frames = r.windows.remove(raw.win_id) ?? []
+    frames.retain { k => k.raw.damage_seq != raw.damage_seq }
+    if frames.len() >= KEPT_FRAMES {
+        frames.try_remove(0)
+    }
+    frames.push(KeptFrame { raw: raw.clone(), include_popups })
+    r.windows.insert(raw.win_id, move frames)
+}
+
+/// Forgets the windows that are gone.
+priv fn RecentFrames.retain(mut r: RecentFrames, windows: Vec<ArgosWindowInfo>) {
+    for win_id in r.windows.keys() {
+        if !windows.any(|w| w.win_id == win_id) {
+            r.windows.remove(win_id)
+        }
+    }
+}
+
+/// The place of the frame at `seq`, or else of the window's last frame: the damage since tells when that moved.
+priv fn RecentFrames.place(r: RecentFrames, win_id: u64, seq: u64) -> Option<FramePlace> {
+    let .Some(frames) = r.windows.get_view(win_id) else { return .None }
+    let at = frames.find_index({ k => k.raw.damage_seq == seq }) ?? frames.len() - 1
+    .Some(place_of(frames[at].raw))
+}
+
+priv fn RecentFrames.last_had_popups(r: RecentFrames, win_id: u64) -> bool {
+    let .Some(frames) = r.windows.get_view(win_id) else { return false }
+    frames[frames.len() - 1].include_popups
+}
+
+/// Whether the frame at `seq` was taken with popups, or `.None` when it is not kept.
+priv fn RecentFrames.popups_of(r: RecentFrames, win_id: u64, seq: u64) -> Option<bool> {
+    let .Some(frames) = r.windows.get_view(win_id) else { return .None }
+    let .Some(at) = frames.find_index({ k => k.raw.damage_seq == seq }) else { return .None }
+    .Some(frames[at].include_popups)
+}
+
+/// The `seq` of `fresh` when it differs from the frame at `seq` only by noise. Clients such as Chromium report the whole
+/// window as damaged when next to nothing changed, so only the pixels tell.
+priv fn RecentFrames.pixels_clear(mut r: RecentFrames, seq: u64, actual_seq: u64, fresh: RawFrame, guarded: GuardedRegion) -> Option<u64> {
+    let .Some(frames) = r.windows.get_view(fresh.win_id) else { return .None }
+    let .Some(at) = frames.find_index({ k => k.raw.damage_seq == seq }) else { return .None }
+    let clear = fresh.damage_seq >= actual_seq && only_noise(frames[at].raw, fresh, guarded)
+    if clear { .Some(fresh.damage_seq) } else { .None }
+}

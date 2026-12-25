@@ -1,4 +1,4 @@
-/// The live [[Decider]]: Liquid AI's `d1.3` and `d1.3-ultra` over HTTPS.
+/// The live [[Decider]]: Liquid AI's `d1.3` and `d1.3-ultra` over HTTPS, and `d1-2B` on this computer.
 namespace skybleed
 
 /// Liquid's decision endpoint.
@@ -75,30 +75,62 @@ pub fn liquid_api_key_from_env() -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var_non_empty("LIQUID_API_KEY")
 }
 
-/// Asks `endpoint` with `api_key`. Every failure is reported, and no request is sent twice.
+/// Asks `endpoint` with `api_key`, which only a server on this computer can do without. Every failure is reported, and no
+/// request is sent twice.
 pub layer Decider.Liquid(api_key: str, endpoint: str): Decider needs { http.Client, std.sys.Clock } {
+    fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } { ask_endpoint(endpoint, api_key, req)? }
+}
+
+/// Asks the server on this computer at `local_endpoint` what is for [[ModelTier.Local]], and `remote_endpoint` with
+/// `api_key` all else. The key never goes to `local_endpoint`.
+pub layer Decider.Tiered(local_endpoint: Option<str>, api_key: str, remote_endpoint: str): Decider
+    needs { http.Client, std.sys.Clock }
+{
     fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } {
-        if api_key.is_empty() {
-            fail .MissingApiKey
+        if req.model != .Local {
+            return ask_endpoint(remote_endpoint, api_key, req)?
         }
-        let body = encode_decide_request(req)?
-        let options = http.RequestOptions {
-            bearer: .Some(api_key.clone()),
-            timeout: .Some(http.ClientTimeout {
-                headers_ms: LIQUID_TIMEOUT_MS, total_ms: LIQUID_TIMEOUT_MS, idle_ms: LIQUID_TIMEOUT_MS,
-            }),
+        let .Some(endpoint) = local_endpoint else {
+            fail .InvalidRequest { detail: "the local model has no endpoint" }
         }
-        let asked_ns = std.sys.Clock.now()
-        let reply = http.Client.post(endpoint, .Json { data: move body }, options) catch {
-            // Status 0: there was no answer. The description names no header, so the key stays out of it.
-            e => fail .Http { status: e.status() ?? 0, detail: e.describe() }
-        }
-        let latency_ms = std.sys.Clock.now().saturating_sub(asked_ns) / 1_000_000
-        if !reply.is_ok() {
-            fail .Http { status: reply.status, detail: excerpt(std.text.from_utf8_lossy(reply.bytes())) }
-        }
-        decode_decide_response(req.questions, reply.bytes(), latency_ms)?
+        ask_endpoint(endpoint, "", req)?
     }
+}
+
+priv fn ask_endpoint(endpoint: str, api_key: str, req: DecideRequest) -> DecideResponse
+    needs { http.Client, std.sys.Clock }
+    fails { DeciderError }
+{
+    if api_key.is_empty() && !is_loopback(endpoint) {
+        fail .MissingApiKey
+    }
+    let body = encode_decide_request(req)?
+    let options = http.RequestOptions {
+        bearer: if api_key.is_empty() { .None } else { .Some(api_key.clone()) },
+        timeout: .Some(http.ClientTimeout {
+            headers_ms: LIQUID_TIMEOUT_MS, total_ms: LIQUID_TIMEOUT_MS, idle_ms: LIQUID_TIMEOUT_MS,
+        }),
+    }
+    let asked_ns = std.sys.Clock.now()
+    let reply = http.Client.post(endpoint, .Json { data: move body }, options) catch {
+        // Status 0: there was no answer. The description names no header, so the key stays out of it.
+        e => fail .Http { status: e.status() ?? 0, detail: e.describe() }
+    }
+    let latency_ms = std.sys.Clock.now().saturating_sub(asked_ns) / 1_000_000
+    if !reply.is_ok() {
+        fail .Http { status: reply.status, detail: excerpt(std.text.from_utf8_lossy(reply.bytes())) }
+    }
+    decode_decide_response(req.questions, reply.bytes(), latency_ms)?
+}
+
+/// Whether `endpoint` is plain HTTP to this computer.
+priv fn is_loopback(endpoint: str) -> bool {
+    if !endpoint.starts_with("http://") {
+        return false
+    }
+    let authority = endpoint.split("/")[2].clone()
+    let host = authority.split(":")[0].clone()
+    !authority.contains("@") && host is "127.0.0.1" | "localhost"
 }
 
 priv fn excerpt(text: str) -> str {

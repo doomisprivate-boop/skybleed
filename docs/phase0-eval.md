@@ -68,3 +68,55 @@ Unchanged pairs include `31` identical frames, `10` ticking wall-clock frames, a
 - Multi-image (`before` + `after`) succeeds (`HTTP 200`, `3,286` tokens) for `noul` / `choice` / `score` / `text`.
 - Combining 2 images with a `box` question in the same request returns **`HTTP 422`**: `"A `box` question needs exactly one image in `images`."`.
   - Consequence for `skybleed` v0 `act()`: pre-action grounding + modal/loading/handoff gate runs in 1 single-image call (~400 ms); post-action verification runs as a 2-image `before`+`after` `noul` + modal/handoff call only when deterministic `argos` damage actually occurred (0.0% FPR), or 1-image `after`-only at `p >= 0.80` when pipelining with next-step grounding.
+
+
+---
+
+## 5. Optional Local Tier 0: `LiquidAI/d1-2B` on RTX 5070 Ti CUDA (2026-12-25)
+
+Host: `heisenbug`, NVIDIA GeForce RTX 5070 Ti (16 GB VRAM), `LiquidAI/d1-2B` rev `8d1a2371`, `bfloat16`, PyTorch 2.16.0, `transformers` 5.19.0, served via `sidecar/sidecar.py` (checkpoint's native `model.system_one`, loopback HTTP). Two independent full runs produced identical answers.
+
+### 5.1 Box Grounding (Same 210 Real `argos` Frames)
+
+| Mode | Model | Center Hit | IoU >= 0.5 | Median Err |
+|---|---|---:|---:|---:|
+| Concrete | **`d1-2B` (local)** | **99.5% (209/210)** | 92.9% | **0.9 px** |
+| Concrete | `d1.3` / `d1.3-ultra` | 99.5% / 99.5% | 93.3% / 94.8% | 2.0 / 2.0 px |
+| Goal-relative | `d1-2B` (local) | 74.3% (156/210) | 63.8% | 1.6 px |
+| Goal-relative | `d1.3` / `d1.3-ultra` | 93.8% / 96.7% | 84.8% / 91.0% | 2.3 / 2.2 px |
+
+- Per-app concrete hit rate on `d1-2B`: Chrome **100%**, Electron **100%**, Qt6 kcalc **100%**, foot **100%**, GTK4 **97.1%** (same single `gtk4_014` full-row vs inner-label item).
+- Goal-relative misses (54 total): 37 returned no box and 17 returned a wrong box — **all 17 wrong boxes had `confidence < 0.41`**. At `confidence >= 0.50`, **120/120 (100.0%)** accepted goal-relative boxes were center hits.
+
+### 5.2 Expanded Absent-Target Negative Set (N = 300)
+
+25 Phase 0 negatives + 200 plausible widgets missing from their screen + 75 cross-app widgets:
+
+| `found >=` | False Positives | FP Rate | Wilson 95% Upper Bound |
+|---:|---:|---:|---:|
+| 0.50 | 7 / 300 | 2.33% | 4.74% |
+| 0.65 | 5 / 300 | 1.67% | 3.84% |
+| 0.80 | 2 / 300 | 0.67% | 2.40% |
+
+Note: `found` alone is not a sufficient gate ("Close pull request" boxed the browser window's close button at `found = 0.94, confidence = 0.61`; max FP confidence was `0.753`). Combining `found >= 0.90 && confidence >= 0.80` yields **0/300 (0.0%) absent FPs** (Wilson 95% UB `1.26%`) and **0 wrong boxes** while keeping **89.5% of concrete calls local**.
+
+### 5.3 Postconditions (`noul`, 100 Before/After Pairs, 2 Images)
+
+| `P(yes) >=` | Unchanged FPR (50 pairs incl. clocks & carets) | Changed TPR (50 labelled / 48 visibly changed) |
+|---:|---:|---:|
+| 0.50 | **0.0%** (0/50) | 90.0% / **93.8%** (45/48) |
+| 0.70 | **0.0%** (0/50) | 88.0% / 91.7% (44/48) |
+| 0.80 | **0.0%** (0/50) | 88.0% / 91.7% (44/48) |
+| 0.90 | **0.0%** (0/50) | 82.0% / 85.4% (41/48) |
+
+### 5.4 Warm CUDA Loopback Latency & Peak VRAM (20 Calls/Cell, Incl. PNG Decode)
+
+| PNG Size | Box Questions | Uncompiled p50 / p95 | `--compile` p50 / p95 |
+|---|---:|---:|---:|
+| 1280x800 | 1 | 108.7 / 129.5 ms | **92.2 / 94.0 ms** |
+| 1280x800 | 4 | 118.6 / 124.4 ms | **113.6 / 117.6 ms** |
+| 1300x820 Chrome | 1 | 110.3 / 111.7 ms | 107.3 / 108.7 ms |
+| 1300x820 Chrome | 4 | 131.3 / 134.3 ms | 122.9 / 125.2 ms |
+
+- Peak `torch.cuda.max_memory_allocated()`: **3,816 MiB** (box calls) / **4,005 MiB** (2-image calls).
+- **Recommended Tier 0 -> Tier 1 escalation rule:** accept local `d1-2B` `box` when `found >= 0.90 && confidence >= 0.80`, otherwise escalate to `d1.3-ultra` (keeps 89.5% of concrete calls local at ~100 ms / $0 with 0 wrong boxes, 0/300 absent FPs, and 99.5% concrete / 96.7% goal-relative cascade accuracy). For 2-image `noul` postconditions, accept `yes` at `>= 0.80` and escalate `< 0.80` to `d1.3-ultra`.

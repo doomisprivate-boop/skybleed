@@ -1,0 +1,100 @@
+/// The conformance suite over two unlike profiles of the scripted desktop, over broken ones, and under faults.
+namespace skybleed
+
+test "conformance: an isolated and a physical profile both pass" {
+    for caps in [isolated_caps(), physical_caps()] {
+        provide { DesktopReplay(replay_scene(caps)) } {
+            verify_desktop_conformance(editor())?
+            assert ReplaySpy.snapshot().calls.len() == 5
+        }
+    }
+}
+
+test "conformance: a layer that breaks the contract is caught" {
+    let good = replay_scene(isolated_caps())
+    let flat = TargetInfo { height: 0, ..good.targets[0].clone() }
+    let short = ReplayFrameSpec { token: tok("f"), width: 2, height: 2, rgba: [0, 0, 0, 0] }
+    let blank = ReplayFrameSpec { token: tok(""), width: 2, height: 2 }
+    let busy: ActFault = .Stale { applied: 0, changed: [], next_token: tok("n") }
+    let cases: Vec<(ReplayScenario, str)> = [
+        (ReplayScenario { caps: DesktopCaps { max_concurrent_targets: 0, ..isolated_caps() }, ..good.clone() }, "max_concurrent_targets"),
+        (ReplayScenario { targets: [], ..good.clone() }, "targets()"),
+        (ReplayScenario { targets: [flat], ..good.clone() }, "targets()"),
+        (ReplayScenario { frames: [short], ..good.clone() }, "4 bytes"),
+        (ReplayScenario { frames: [blank], ..good.clone() }, "capture gave an empty token"),
+        (ReplayScenario { settles: [SettleScript { token: tok("") }], ..good.clone() }, "settle gave an empty token"),
+        (ReplayScenario { act_faults: [.Apply { next_token: tok("") }], ..good.clone() }, "act gave an empty token"),
+        (ReplayScenario { act_faults: [busy], ..good.clone() }, "act gave"),
+    ]
+    for (scenario, breach) in cases {
+        provide { DesktopReplay(scenario.clone()) } {
+            let verdict = try verify_desktop_conformance(editor())
+            assert verdict is .Err(.Protocol { .. })
+            if verdict is .Err(.Protocol { detail }) { assert detail.contains(breach) }
+        }
+    }
+}
+
+/// What two events under `guard` come to when `fault` strikes.
+priv fn struck(caps: DesktopCaps, fault: ActFault, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+    provide { DesktopReplay(ReplayScenario { act_faults: [fault.clone()], ..replay_scene(caps) }) } {
+        let frame = Desktop.capture(editor(), true)?
+        Desktop.act(editor(), frame.token, two_events(), guard)?
+    }
+}
+
+test "conformance: noise off the target region rebases, and noise on it is Stale" {
+    let noise = Rect { x: 10, y: 10, width: 2, height: 4 }
+    let button = Rect { x: 0, y: 0, width: 8, height: 8 }
+    let field = Rect { x: 8, y: 8, width: 16, height: 8 }
+    let fault: ActFault = .RegionNoise { noise_rect: noise, next_token: tok("n"), checked_gap_us: 300 }
+    for (caps, proof) in [(isolated_caps(), FreshnessProof.Atomic), (physical_caps(), .Checked { gap_us: 300 })] {
+        let clean = InputOutcome.Applied { applied: 2, proof, now: tok("n") }
+        let stale = InputOutcome.Stale { applied: 0, changed: [noise], now: tok("n") }
+        assert struck(caps, fault, .Region { rects: [button] })? == clean
+        assert struck(caps, fault, .Region { rects: [field], ignore: [noise] })? == clean
+        assert struck(caps, fault, .Region { rects: [button, field] })? == stale
+        assert struck(caps, fault, .WholeTarget)? == stale
+        assert struck(caps, fault, .None)? == .Applied { applied: 2, proof: .Unchecked, now: tok("n") }
+    }
+}
+
+test "conformance: input cut short tells exactly how much was applied" {
+    let area = Rect { x: 1, y: 1, width: 2, height: 2 }
+    for caps in [isolated_caps(), physical_caps()] {
+        let guard = InputGuard.Region { rects: [area] }
+        assert struck(caps, .Stale { applied: 2, changed: [area], next_token: tok("n") }, guard)?
+            == .Stale { applied: 2, changed: [area], now: tok("n") }
+        assert struck(caps, .TargetLost { applied: 1, why: "closed" }, guard)? == .TargetLost { applied: 1, why: "closed" }
+        assert struck(caps, .Locked { applied: 0, reason: "viewer" }, guard)? == .Locked { applied: 0, reason: "viewer" }
+    }
+}
+
+test "conformance: a settle may time out and may lose track of the damage" {
+    let settles: Vec<SettleScript> = [
+        SettleScript { quiet: false, token: tok("s1") },
+        SettleScript { token: tok("s2"), damage_overflow: true },
+    ]
+    provide { DesktopReplay(ReplayScenario { settles, ..replay_scene(physical_caps()) }) } {
+        let late = Desktop.settle(editor(), tok("f1"), 50, 500, [])?
+        assert !late.quiet && !late.damage_overflow && late.token == tok("s1")
+        let lost = Desktop.settle(editor(), late.token, 50, 500, [])?
+        assert lost.quiet && lost.damage_overflow && lost.token == tok("s2")
+    }
+}
+
+test "conformance: a secret never reaches the log, whatever becomes of the input" {
+    let events: Vec<DesktopEvent> = [.Type { text: "s3cr3t", redact: true }, .Type { text: "plain" }]
+    let faults: Vec<ActFault> = [
+        .Apply { next_token: tok("n") },
+        .Stale { applied: 1, changed: [], next_token: tok("n") },
+        .TargetLost { applied: 0, why: "closed" },
+        .Locked { applied: 0, reason: "viewer" },
+    ]
+    provide { DesktopReplay(ReplayScenario { act_faults: faults, ..replay_scene(isolated_caps()) }) } {
+        for _ in 0..5 { let _ = Desktop.act(editor(), tok("f1"), events, .WholeTarget)? }
+        let calls = ReplaySpy.snapshot().calls
+        assert calls.len() == 5
+        for call in calls { assert !call.contains("s3cr3t") && call.contains("<redacted>") && call.contains("plain") }
+    }
+}

@@ -1,0 +1,117 @@
+/// Append-only JSONL run journal and structured handback contracts for `skybleed`.
+///
+/// Every reflex run appends monotonic `JournalRecord` entries (one JSON object per line) used for:
+/// - offline calibration and deterministic replay,
+/// - structured MCP handback to the calling planner agent,
+/// - optional read-only inspection in a separate `pkg/ui` viewer.
+///
+/// Redacted input text is never stored in journal records.
+namespace skybleed
+
+/// Terminal anti-stupidity stop status returned in a reflex-runner handback payload.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum RunStopStatus {
+    Done
+    TargetNotFound
+    LowConfidence
+    NoEffect
+    LoopDetected
+    StaleExhausted
+    BudgetExhausted
+    TargetLost
+    Locked
+}
+
+/// How much of the stopped step's input events had already been committed to the target.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum InputCommitted {
+    None
+    Partial
+    All
+}
+
+/// Grounded box summary recorded in a `DecisionMade` journal event.
+@derive(std.Json, std.Eq, std.Show)
+pub struct JournalBox {
+    pub label: str
+    pub rect: Option<NormBox> = .None
+    pub found: f64
+    pub confidence: f64
+}
+
+/// One append-only event in a `skybleed` run journal.
+@derive(std.Json, std.Eq, std.Show)
+pub enum JournalEvent {
+    RunStarted {
+        run_id: str
+        target_id: str
+        caps: DesktopCaps
+        timestamp_ms: u64
+    }
+    FrameCaptured {
+        run_id: str
+        step_index: u32
+        token: FrameToken
+        width: u32
+        height: u32
+        tile_hash: str
+        timestamp_ms: u64
+    }
+    DecisionMade {
+        run_id: str
+        step_index: u32
+        model: str
+        boxes: Vec<JournalBox>
+        postcond_prob: Option<f64> = .None
+        input_tokens: u64
+        cost_usd: f64
+        latency_ms: u64
+        timestamp_ms: u64
+    }
+    InputAttempted {
+        run_id: str
+        step_index: u32
+        basis: FrameToken
+        event_count: u64
+        guard: InputGuard
+        outcome: InputOutcome
+        timestamp_ms: u64
+    }
+    SettledObserved {
+        run_id: str
+        step_index: u32
+        quiet: bool
+        token: FrameToken
+        changed_rects: Vec<Rect>
+        damage_overflow: bool = false
+        ignored_updates: u64 = 0
+        timestamp_ms: u64
+    }
+    RunStopped {
+        run_id: str
+        status: RunStopStatus
+        stopped_at_step: Option<u32> = .None
+        input_committed: InputCommitted
+        events_applied: u64
+        reason: str
+        total_decider_calls: u32
+        total_cost_usd: f64
+        elapsed_ms: u64
+        timestamp_ms: u64
+    }
+}
+
+/// One schema-versioned line in a JSONL run journal.
+@derive(std.Json, std.Eq, std.Show)
+pub struct JournalRecord {
+    pub schema_version: u32 = 1
+    pub seq: u64
+    pub event: JournalEvent
+}
+
+/// Errors reading or appending a run journal.
+@derive(std.Eq, std.Show)
+pub enum JournalError {
+    Io { detail: str }
+    Decode { line: u64, detail: str }
+}

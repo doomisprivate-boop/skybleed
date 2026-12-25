@@ -1,0 +1,175 @@
+/// Public contracts for `skybleed`'s god-mode pure-MCP & CLI reflex runner.
+///
+/// Core reflex code depends strictly on `service Desktop` and `service Decider` — zero backend-specific
+/// identifiers, zero internal LLM planner, and zero safety-theater gates.
+namespace skybleed
+
+/// Concrete input action targeting a grounded visual referent (or focused target for key/type).
+@derive(std.Json, std.Eq, std.Show)
+pub enum Action {
+    Click { button: str = "left", clicks: u32 = 1 }
+    DoubleClick { button: str = "left" }
+    Move
+    Scroll { dx: f64 = 0.0, dy: f64 = 0.0 }
+    Type { text: str, redact: bool = false }
+    Key { key: str, mods: Vec<str> = [] }
+}
+
+/// Raw frame-pixel escape hatch targeting an exact coordinate on a previously captured frame token.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DirectPoint {
+    pub token: FrameToken
+    pub x: f64
+    pub y: f64
+}
+
+/// Bounded repetition until a visual `noul` condition holds.
+@derive(std.Json, std.Eq, std.Show)
+pub struct RepeatSpec {
+    pub until: str
+    pub max: u32 = 8
+}
+
+/// One step in a `desktop_run` burst.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReflexStep {
+    pub step_id: str = ""
+    /// Natural-language visual referent to ground with a `box` question. Empty for unaimed key/type or `at`.
+    pub referent: str = ""
+    pub action: Action
+    /// Optional raw pixel coordinate on a known frame token (bypasses `box` grounding).
+    pub at: Option<DirectPoint> = .None
+    /// Optional post-action `noul` verification question; omit for maximum speed.
+    pub expect: Option<str> = .None
+    /// Optional bounded repeat loop until `repeat.until` holds.
+    pub repeat: Option<RepeatSpec> = .None
+    /// Target-local rectangles ignored during settle and masked 8x8 tile hashing (blinking cursors, clocks).
+    pub ignore_rects: Vec<Rect> = []
+}
+
+/// Hard anti-stupidity budgets for one `desktop_run` invocation.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ReflexBudget {
+    pub max_steps: u32 = 12
+    pub max_decider_calls: u32 = 24
+    pub max_wall_ms: u64 = 45_000
+    pub max_stale_retries: u32 = 2
+}
+
+/// Empirically calibrated decision thresholds (derived from `docs/phase0-eval.md`).
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ReflexThresholds {
+    /// Minimum `box.found` probability to treat a referent as present.
+    pub box_found_min: f64 = 0.50
+    /// Minimum `box.confidence` to click/act without escalating.
+    pub box_conf_min: f64 = 0.65
+    /// Minimum 2-image `noul` probability when an optional `expect` or `repeat.until` is specified.
+    pub postcond_min: f64 = 0.70
+    /// Minimum `box.confidence` on the default tier worth escalating to `escalate_model`.
+    pub escalate_from: f64 = 0.50
+}
+
+/// When `desktop_run` includes the latest PNG frame (base64) in its handback payload.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum ReturnFrameMode {
+    OnStop
+    Always
+    Never
+}
+
+/// Result of `desktop_targets`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopTargetsResult {
+    pub caps: DesktopCaps
+    pub targets: Vec<TargetInfo>
+}
+
+/// Request for `desktop_look`: capture a target and optionally answer typed `d1` questions.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopLookRequest {
+    pub target: TargetId
+    pub ask: Vec<NamedQuestion> = []
+    pub include_image: bool = false
+    pub include_popups: bool = true
+    pub model: ModelTier = .Small
+}
+
+/// Result of `desktop_look`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopLookResult {
+    pub target: TargetId
+    pub token: FrameToken
+    pub width: u32
+    pub height: u32
+    pub tile_hash: str
+    pub image_png_base64: Option<str> = .None
+    pub answers: Vec<NamedAnswer> = []
+    pub decider_calls: u32 = 0
+    pub cost_usd: f64 = 0.0
+    pub latency_ms: u64 = 0
+}
+
+/// Request for `desktop_run`: execute a step burst at maximum speed and return structured handback.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopRunRequest {
+    pub target: TargetId
+    pub steps: Vec<ReflexStep>
+    pub budget: ReflexBudget = ReflexBudget {}
+    pub thresholds: ReflexThresholds = ReflexThresholds {}
+    pub default_model: ModelTier = .Small
+    pub escalate_model: Option<ModelTier> = .Some(.Ultra)
+    pub quiet_ms: u64 = 200
+    pub idle_timeout_ms: u64 = 2500
+    pub include_popups: bool = true
+    pub return_frame: ReturnFrameMode = .OnStop
+    pub journal_path: Option<str> = .None
+}
+
+/// Per-step summary returned inside `DesktopRunResult`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct StepOutcomeSummary {
+    pub index: u32
+    pub step_id: str
+    pub events_applied: u64
+    pub postcond_prob: Option<f64> = .None
+    pub elapsed_ms: u64
+}
+
+/// Structured handback returned by `desktop_run` to the calling MCP agent or CLI.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopRunResult {
+    pub run_id: str
+    pub status: RunStopStatus
+    pub completed_steps: u32
+    pub total_steps: u32
+    pub stopped_at: Option<u32> = .None
+    pub input_committed: InputCommitted
+    pub events_applied: u64
+    pub reason: str
+    pub steps: Vec<StepOutcomeSummary>
+    pub last_token: Option<FrameToken> = .None
+    pub last_frame_png_base64: Option<str> = .None
+    pub changed_rects: Vec<Rect> = []
+    pub decider_calls: u32
+    pub total_tokens: u64
+    pub total_cost_usd: f64
+    pub elapsed_ms: u64
+}
+
+/// Result of explicit opt-in `desktop_handoff`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopHandoffResult {
+    pub target: TargetId
+    pub handed_off: bool
+    pub reason: str
+}
+
+/// Errors raised by the reflex runner.
+@derive(std.Eq, std.Show)
+pub enum ReflexError {
+    InvalidInput { detail: str }
+    Desktop { err: DesktopError }
+    Decider { err: DeciderError }
+    Journal { err: JournalError }
+    Encode { detail: str }
+}

@@ -7,15 +7,18 @@ namespace skybleed
 /// Decision model tier.
 @derive(Copy, std.Json, std.Eq, std.Show)
 pub enum ModelTier {
-    /// `d1.3` (fast, $0.02 / 1M input tokens).
+    /// Local `LiquidAI/d1-2B` loopback sidecar (Tier 0, free, low-latency CUDA).
+    Local
+    /// Hosted `d1.3` (fast, $0.02 / 1M input tokens).
     Small
-    /// `d1.3-ultra` (stronger reasoning & goal-relative grounding, $0.042 / 1M input tokens).
+    /// Hosted `d1.3-ultra` (stronger reasoning & goal-relative grounding, $0.042 / 1M input tokens).
     Ultra
 }
 
 /// Canonical Liquid API slug for a model tier.
 pub fn ModelTier.slug(t: ModelTier) -> str {
     match t {
+        .Local => "d1-2B"
         .Small => "d1.3"
         .Ultra => "d1.3-ultra"
     }
@@ -46,7 +49,7 @@ pub struct ChoiceOption {
 }
 
 /// Typed question sent to `Decider.decide`.
-@derive(std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show)
 pub enum Question {
     Noul { instructions: str, true_criteria: Option<str> = .None, false_criteria: Option<str> = .None }
     Choice { instructions: str, options: Vec<ChoiceOption> }
@@ -56,7 +59,7 @@ pub enum Question {
 }
 
 /// A question keyed by its caller-chosen name.
-@derive(std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show)
 pub struct NamedQuestion {
     pub name: str
     pub question: Question
@@ -70,7 +73,7 @@ pub struct ChoiceProb {
 }
 
 /// Typed calibrated answer returned by `Decider.decide`.
-@derive(std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show)
 pub enum Answer {
     Noul { prob: f64 }
     Choice { choice: str, confidence: f64, probs: Vec<ChoiceProb> }
@@ -80,7 +83,7 @@ pub enum Answer {
 }
 
 /// A named answer in `DecideResponse`.
-@derive(std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show)
 pub struct NamedAnswer {
     pub name: str
     pub answer: Answer

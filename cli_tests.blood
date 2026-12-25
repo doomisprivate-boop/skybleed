@@ -1,128 +1,101 @@
 /// Tests of the command line.
 namespace skybleed
 
-priv fn act_line(action: [str]) -> CliCommand fails { SkybleedError } {
-    let args: Vec<str> = ["act", "--socket", "/s/agent.sock", "--win", "7", "--referent", "The field.", "--expect", "Did it?"]
-    for arg in action { args.push(arg.clone()) }
-    parse_cli_args(args)?
+test "cli: targets, handoff, conformance and journal" {
+    assert parse_cli_args(["targets", "--socket", "/s"])? == .Targets { socket: "/s" }
+    assert parse_cli_args(["handoff", "--socket", "/s", "--target", "win:7", "--reason", "Log in."])? == .Handoff {
+        socket: "/s", target: win7(), reason: "Log in.",
+    }
+    assert parse_cli_args(["conformance", "--socket=/s", "--target=win:7"])? == .Conformance { socket: "/s", target: win7() }
+    assert parse_cli_args(["journal", "--path", "/j"])? == .Journal { path: "/j" }
 }
 
-priv fn parsed_action(action: [str]) -> Action fails { SkybleedError } {
-    let .Act { request, .. } = act_line(action)? else { fail invalid("not act") }
-    request.action.clone()
-}
-
-test "cli: act takes a whole request, with safe as its risk" {
-    let request = ActRequest { win_id: 7, referent: "The field.", action: .Click {}, expect: "Did it?" }
-    assert act_line(["--action", "click"])? == .Act {
-        socket: "/s/agent.sock", trace: .None, endpoint: LIQUID_ENDPOINT, request: request.clone(),
+test "cli: look, run and mcp have defaults, and take the models" {
+    let access = ModelAccess { endpoint: "https://e", local_endpoint: .Some("http://localhost:1/") }
+    let models = ["--endpoint", "https://e", "--local-endpoint", "http://localhost:1/", "--model", "local"]
+    let look: Vec<str> = ["look", "--socket", "/s", "--target", "win:7"]
+    assert parse_cli_args(look)? == .Look {
+        socket: "/s", access: ModelAccess {}, target: win7(), image: false, ask_json: .None, model: .Small,
     }
-    assert act_line(["--action=click", "--risk=commit", "--trace", "/t", "--endpoint", "https://e"])? == .Act {
-        socket: "/s/agent.sock", trace: .Some("/t"), endpoint: "https://e", request: ActRequest { risk: .Commit, ..request.clone() },
+    for arg in ["--image", "--ask-json", "/a"] { look.push(arg.clone()) }
+    for arg in models { look.push(arg.clone()) }
+    assert parse_cli_args(look)? == .Look {
+        socket: "/s", access: access.clone(), target: win7(), image: true, ask_json: .Some("/a"), model: .Local,
     }
-}
-
-test "cli: every action is spelled with its own options" {
-    assert parsed_action(["--action", "double-click"])? == .DoubleClick {}
-    assert parsed_action(["--action", "move"])? == .Move
-    assert parsed_action(["--action", "scroll", "--dy", "-15.5"])? == .Scroll { dx: 0.0, dy: -15.5 }
-    assert parsed_action(["--action", "type", "--text", "--a=b"])? == .Type { text: "--a=b" }
-    assert parsed_action(["--action", "type", "--redact", "--text", "x"])? == .Type { text: "x", redact: true }
-    assert parsed_action(["--action", "key", "--key", "t", "--mods", "Ctrl,Shift"])? == .Key { key: "t", mods: ["Ctrl", "Shift"] }
-}
-
-test "cli: act-batch, compile-plan, replay and visual evidence" {
-    let batch = CliCommand.ActBatch {
-        socket: "/s", trace: .None, endpoint: LIQUID_ENDPOINT, win_id: 7, steps_json: "/b.json", expect: "Filled?", risk: .Safe,
+    let run: Vec<str> = ["run", "--socket", "/s", "--target", "win:7", "--steps-json", "/b"]
+    assert parse_cli_args(run)? == .Run {
+        socket: "/s", access: ModelAccess {}, target: win7(), steps_json: "/b", journal: .None, model: .Small,
+        escalate: .Some(.Ultra), return_frame: .OnStop,
     }
-    let args: Vec<str> = ["act-batch", "--socket", "/s", "--win", "7", "--steps-json", "/b.json", "--expect", "Filled?"]
-    assert parse_cli_args(args)? == batch
-    for arg in ["--risk", "commit", "--trace", "/t", "--endpoint", "https://e"] { args.push(arg.clone()) }
-    assert parse_cli_args(args)? == .ActBatch {
-        socket: "/s", trace: .Some("/t"), endpoint: "https://e", win_id: 7, steps_json: "/b.json", expect: "Filled?", risk: .Commit,
+    for arg in ["--journal", "/j", "--escalate", "none", "--return-frame", "always"] { run.push(arg.clone()) }
+    for arg in models { run.push(arg.clone()) }
+    assert parse_cli_args(run)? == .Run {
+        socket: "/s", access: access.clone(), target: win7(), steps_json: "/b", journal: .Some("/j"), model: .Local,
+        escalate: .None, return_frame: .Always,
     }
-    assert parse_cli_args(["compile-plan", "--name", "n", "--traces", "/t", "--out", "/p"])? == .CompilePlan {
-        name: "n", traces: "/t", out: "/p", done_claim: .None, done_evidence_box: .None,
+    let serve: Vec<str> = ["mcp", "--socket", "/s"]
+    assert parse_cli_args(serve)? == .Mcp { socket: "/s", access: ModelAccess {}, setup: McpSetup {} }
+    for arg in ["--journal", "/j", "--escalate", "small"] { serve.push(arg.clone()) }
+    for arg in models { serve.push(arg.clone()) }
+    assert parse_cli_args(serve)? == .Mcp {
+        socket: "/s", access, setup: McpSetup { journal: .Some("/j"), model: .Local, escalate: .Some(.Small) },
     }
-    assert parse_cli_args([
-        "compile-plan", "--name", "n", "--traces", "/t", "--out", "/p", "--done-claim", "Done?", "--done-evidence-box", "The banner.",
-    ])? == .CompilePlan { name: "n", traces: "/t", out: "/p", done_claim: .Some("Done?"), done_evidence_box: .Some("The banner.") }
-    assert parse_cli_args(["replay", "--socket", "/s", "--win", "7", "--plan", "/p"])? == .Replay {
-        socket: "/s", trace: .None, endpoint: LIQUID_ENDPOINT, win_id: 7, plan: "/p", non_visual_verified: false,
-    }
-    assert parse_cli_args(["replay", "--socket", "/s", "--win", "7", "--plan", "/p", "--trace", "/t", "--non-visual-ok"])? == .Replay {
-        socket: "/s", trace: .Some("/t"), endpoint: LIQUID_ENDPOINT, win_id: 7, plan: "/p", non_visual_verified: true,
-    }
-    assert parse_cli_args(["done", "--socket", "/s", "--win", "1", "--claim", "Done?", "--evidence-box", "The banner."])? == .Done {
-        socket: "/s", request: DoneRequest { win_id: 1, claim: "Done?", evidence_box: .Some("The banner.") },
-    }
-    let wrong: Vec<Vec<str>> = [
-        ["act-batch", "--socket", "/s", "--win", "7", "--expect", "x"],
-        ["compile-plan", "--name", "n", "--traces", "/t"],
-        ["compile-plan", "--name", "n", "--traces", "/t", "--out", "/p", "--socket", "/s"],
-        ["replay", "--socket", "/s", "--win", "7"],
-        ["replay", "--socket", "/s", "--win", "7", "--plan", "/p", "--expect", "x"],
-    ]
-    for line in wrong {
-        assert (try parse_cli_args(line)) is .Err(.InvalidInput { .. })
-    }
-}
-
-test "cli: the steps of a batch are read as the usage shows them" {
-    provide { std.sys.MemFs } {
-        let shown = cli_usage()
-        let start = shown.find("[{")?
-        std.sys.write_text("/b.json", shown[start..shown.find("}]")? + 2])?
-        assert load_batch_steps("/b.json")? == [
-            BatchStep { referent: "The Name field.", action: .Type { text: "Ada" } },
-            BatchStep { referent: "", action: .Key { key: "Tab" } },
-        ]
-        std.sys.write_text("/b.json", r#"[{"referent":"x"}]"#)?
-        assert (try load_batch_steps("/b.json")) is .Err(.InvalidInput { .. })
-    }
-}
-
-test "cli: compile-plan writes a plan without a session or a key" {
-    provide { std.sys.Clock.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
-        append_trace("/t", click_trace("s1", advanced()))?
-        assert write_plan("n", "/t", "/p", .None, .None) == 0
-        assert load_plan("/p")? == CachedPlan { name: "n", steps: [single("s1")] }
-        assert write_plan("n", "/none", "/p", .None, .None) == EXIT_FAILURE
-    }
-}
-
-test "cli: done and mcp" {
-    assert parse_cli_args(["done", "--socket", "/s", "--win", "1", "--claim", "Done?", "--evidence-question", "The ID.", "--non-visual-ok"])? == .Done {
-        socket: "/s",
-        request: DoneRequest { win_id: 1, claim: "Done?", evidence_question: .Some("The ID."), non_visual_verified: true },
-    }
-    assert parse_cli_args(["mcp", "--socket", "/s"])? == .Mcp { socket: "/s", trace: .None, endpoint: LIQUID_ENDPOINT }
 }
 
 test "cli: what is wrong is refused, not guessed" {
     let wrong: Vec<Vec<str>> = [
         [],
-        ["--action"],
-        ["--action", "drag"],
-        ["--action", "click", "--text", "x"],
-        ["--action", "click", "--dy", "1"],
-        ["--action", "scroll"],
-        ["--action", "scroll", "--dy", "nan"],
-        ["--action", "scroll", "--dy", "much"],
-        ["--action", "type"],
-        ["--action", "key", "--key", "a", "--mods", "Ctrl,"],
-        ["--action", "click", "--action", "click"],
-        ["--action", "click", "--risk", "none"],
-        ["--action", "click", "--claim", "x"],
-        ["--action", "click", "--what", "x"],
-        ["--action", "click", "extra"],
-        ["--action", "type", "--text", "x", "--redact=no"],
+        ["fly"],
+        ["act", "--socket", "/s"],
+        ["targets"],
+        ["targets", "--socket"],
+        ["targets", "--socket", ""],
+        ["targets", "--socket", "/s", "extra"],
+        ["targets", "--socket", "/s", "--socket", "/s"],
+        ["targets", "--socket", "/s", "--target", "win:7"],
+        ["targets", "--socket", "/s", "--what", "x"],
+        ["look", "--socket", "/s"],
+        ["look", "--socket", "/s", "--target", "win:7", "--image=no"],
+        ["look", "--socket", "/s", "--target", "win:7", "--model", "huge"],
+        ["look", "--socket", "/s", "--target", "win:7", "--journal", "/j"],
+        ["run", "--socket", "/s", "--target", "win:7"],
+        ["run", "--socket", "/s", "--target", "win:7", "--steps-json", "/b", "--escalate", "local"],
+        ["run", "--socket", "/s", "--target", "win:7", "--steps-json", "/b", "--return-frame", "maybe"],
+        ["handoff", "--socket", "/s", "--target", "win:7"],
+        ["journal", "--socket", "/s"],
     ]
-    for action in wrong {
-        assert (try act_line(action)) is .Err(.InvalidInput { .. })
-    }
-    let lines: Vec<Vec<str>> = [[], ["fly"], ["mcp"], ["done", "--socket", "/s", "--win", "x", "--claim", "c"]]
-    for args in lines {
+    for args in wrong {
         assert (try parse_cli_args(args)) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "cli: steps and questions are read as the usage shows them" {
+    provide { std.sys.MemFs } {
+        let shown = cli_usage()
+        let start = shown.find("[{\"referent\"")?
+        std.sys.write_text("/steps", shown[start..shown.find_from("}]", start)? + 2])?
+        assert load_json<Vec<ReflexStep>>("/steps")? == [
+            type_into("The Name field.", "Ada"), ReflexStep { expect: .Some("Did it save?"), ..click_on("The Save button.") },
+        ]
+        let asked = shown.find("[{\"name\"")?
+        std.sys.write_text("/ask", shown[asked..shown.find_from("}]", asked)? + 2])?
+        assert load_json<Vec<NamedQuestion>>("/ask")? == [
+            NamedQuestion { name: "saved", question: .Noul { instructions: "Is a green banner visible?" } },
+        ]
+        std.sys.write_text("/bad", r#"[{"referent":"x"}]"#)?
+        for path in ["/bad", "/none"] {
+            assert (try load_json<Vec<ReflexStep>>(path)) is .Err(.InvalidInput { .. })
+        }
+    }
+}
+
+test "cli: journal tells how the runs in it ended" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([]), std.sys.Stdio.Capture } {
+        let result = desktop_run(DesktopRunRequest { journal_path: .Some("/j"), ..run_of([press_key("a")]) })?
+        let told = journal_summary("/j")?
+        assert told.starts_with("6 records, 1 runs\n") && told.contains(result.run_id) && told.contains("all 1 steps are done")
+        assert print_journal("/j") == 0 && print_journal("/none") == EXIT_FAILURE
+        std.sys.write_text("/j", "nonsense\n")?
+        assert (try journal_summary("/j")) is .Err(.Journal { err: .Decode { line: 1, .. } })
     }
 }

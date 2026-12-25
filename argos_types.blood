@@ -79,8 +79,20 @@ pub enum ArgosClientError {
     Rpc { code: i64, message: str }
 }
 
-/// Direct `agent.sock` + memfd boundary used by the `skybleed` executor.
+/// Metadata for one mapped window reported by `argos` `windows`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ArgosWindowInfo {
+    pub win_id: u64
+    pub app_id: str
+    pub title: str
+    pub width: u32
+    pub height: u32
+    pub focused: bool = true
+}
+
+/// Direct `agent.sock` + memfd wire layer backing `Desktop.Argos`.
 pub service ArgosTransport {
+    fn list_windows() -> Vec<ArgosWindowInfo> fails { ArgosClientError }
     fn read_frame(win_id: u64, include_popups: bool) -> RawFrame fails { ArgosClientError }
     fn wait_idle(win_id: u64, quiet_ms: u64, timeout_ms: u64, ignore_rects: Vec<Rect>) -> IdleStatus fails { ArgosClientError }
     fn damage_rects(win_id: u64, since_seq: u64) -> DamageSince fails { ArgosClientError }

@@ -1,17 +1,16 @@
-/// Tests of the MCP server: the protocol and the tools over a scripted window and model.
+/// Tests of the MCP server: the protocol and the tools over a scripted desktop and model.
 namespace skybleed
 
 priv const MCP_INITIALIZE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
 priv const MCP_INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
 priv const MCP_LIST: str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#
-priv const CLICK_ARGS: str = r#"{"win_id":7,"referent":"The Save button.","action":"click","expect":"Did it save?","risk":"safe","step_id":"s1"}"#
 
 /// Feeds one line and returns the one line that answers it, or "".
-priv fn mcp_exchange(mut state: ExecutorState, trace_path: Option<str>, mut session: mcp.Session, line: str) -> str
-    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+priv fn mcp_exchange(setup: McpSetup, mut session: mcp.Session, line: str) -> str
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
 {
     if session.feed(line) is .Some(event) {
-        answer_mcp_event(mut state, trace_path, mut session, move event)
+        answer_mcp_event(setup, mut session, move event)
     }
     let frames = session.take_outbound()
     if frames.is_empty() {
@@ -21,149 +20,121 @@ priv fn mcp_exchange(mut state: ExecutorState, trace_path: Option<str>, mut sess
     std.text.from_utf8_lossy(frames[0].bytes.view_of())
 }
 
-priv fn call_tool(mut state: ExecutorState, trace_path: Option<str>, mut session: mcp.Session, name: str, args: str) -> str
-    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
-{
-    let line = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
-    mcp_exchange(mut state, trace_path, mut session, line)
-}
-
-/// A session that has shaken hands.
-priv fn ready_session(mut state: ExecutorState) -> mcp.Session
-    needs { ArgosTransport, Decider, std.sys.Clock, std.sys.Fs }
+/// What a session that has shaken hands answers to one tool call.
+priv fn call_tool(setup: McpSetup, name: str, args: str) -> str
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
     fails { mcp.Error }
 {
     let session = mcp_session()?
-    assert mcp_exchange(mut state, .None, mut session, MCP_INITIALIZE).contains("\"name\":\"skybleed\"")
-    assert mcp_exchange(mut state, .None, mut session, MCP_INITIALIZED) == ""
-    session
+    assert mcp_exchange(setup, mut session, MCP_INITIALIZE).contains("\"name\":\"skybleed\"")
+    assert mcp_exchange(setup, mut session, MCP_INITIALIZED) == ""
+    mcp_exchange(setup, mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")
 }
 
-test "mcp: lists its tools" {
-    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing() }) } {
-        let state = fresh_state()
-        let session = ready_session(mut state)?
-        let listed = mcp_exchange(mut state, .None, mut session, MCP_LIST)
-        assert listed.contains("\"name\":\"act\"") && listed.contains("\"name\":\"verify_done\"")
-        assert listed.contains("request_handoff_on_block") && listed.contains("evidence_question")
-        assert listed.contains("\"name\":\"act_batch\"") && listed.contains("\"name\":\"replay_plan\"")
-        assert listed.contains("\"evidence_box\"") && listed.contains("\"plan_path\"") && listed.contains("\"maxItems\":8")
+test "mcp: offers four tools and no more" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        let session = mcp_session()?
+        mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZE)
+        mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZED)
+        let listed = mcp_exchange(McpSetup {}, mut session, MCP_LIST)
+        for name in ["desktop_targets", "desktop_look", "desktop_run", "desktop_handoff"] {
+            assert listed.contains("\"name\":\"$name\"")
+        }
+        assert listed.split("\"inputSchema\"").len() == 5
     }
 }
 
-test "mcp: act returns the outcome with its confidence and writes a trace" {
-    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.9), effect(0.95)] }) } {
-        let state = fresh_state()
-        let session = ready_session(mut state)?
-        let answer = call_tool(mut state, .Some("/t.jsonl"), mut session, "act", CLICK_ARGS)
-        assert answer.contains(r#""structuredContent":{"outcome":{"Advanced":{"seq":12,"confidence":0.95,"evidence":"#)
-        assert answer.contains(r#""box_confidence":0.9,"postcond_prob":0.95,"decider_calls":2"#)
-        assert !answer.contains("\"isError\":true")
-        let trace = std.json.decode<ActTrace>(std.sys.Fs.read_text("/t.jsonl")?.trim())?
-        assert trace.step_id == "s1" && trace.outcome is .Advanced { .. }
+test "mcp: targets and handoff" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        let listed = call_tool(McpSetup {}, "desktop_targets", "{}")?
+        assert listed.contains(r#""structuredContent":{"caps":{"freshness":"Atomic""#) && listed.contains(r#""id":{"value":"editor"}"#)
+        let handed = call_tool(McpSetup {}, "desktop_handoff", r#"{"target":"editor","reason":"Log in."}"#)?
+        assert handed.contains(r#""handed_off":true"#) && ReplaySpy.snapshot().calls == ["handoff editor Log in."]
     }
 }
 
-test "mcp: a step whose trace cannot be written still tells what happened" {
-    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.9), effect(0.95)] }) } {
-        let state = fresh_state()
-        let session = ready_session(mut state)?
-        let answer = call_tool(mut state, .Some("/no/such/t.jsonl"), mut session, "act", CLICK_ARGS)
-        assert answer.contains("\"isError\":true") && answer.contains("Advanced") && answer.contains("trace was not written")
+test "mcp: look answers questions of every kind, and returns the frame as an image" {
+    let answers: Vec<NamedAnswer> = [noul("a", 0.9)]
+    let args = r#"{"target":"editor","include_image":true,"model":"ultra","ask":[
+{"name":"a","kind":"noul","instructions":"A?","true_criteria":"yes"},
+{"name":"b","kind":"choice","instructions":"B?","options":[{"name":"x","description":"y"}]},
+{"name":"c","kind":"box","instructions":"C."},{"name":"d","kind":"boxes","instructions":"D.","max":3},{"name":"e","kind":"text","instructions":"E."}]}"#.replace("\n", "")
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([answers]) } {
+        let answer = call_tool(McpSetup {}, "desktop_look", args)?
+        assert answer.contains(r#""token":{"opaque":"f0"}"#) && answer.contains(r#""image_png_base64":null"#)
+        assert answer.contains(r#""type":"image""#) && answer.contains(r#""mimeType":"image/png""#)
+        let asked = ModelSpy.asked()
+        assert asked.len() == 1 && asked[0].model is .Ultra
+        assert [q.question.clone() for q in asked[0].questions] == [
+            Question.Noul { instructions: "A?", true_criteria: .Some("yes") },
+            .Choice { instructions: "B?", options: [ChoiceOption { name: "x", description: "y" }] },
+            .Box { instructions: "C." }, .Boxes { instructions: "D.", max: 3 }, .Text { instructions: "E." },
+        ]
     }
 }
 
-test "mcp: a verified claim ends the task" {
-    let done: Vec<NamedAnswer> = [noul("claim_met", 0.97), text_reply("evidence", .Some("A-1001"), 0.9)]
-    let unproven: Vec<NamedAnswer> = [noul("claim_met", 0.97)]
-    let script = SceneState { frames: changing(), replies: [clear_view(0.9), effect(0.95), unproven, done] }
-    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(script) } {
-        let state = fresh_state()
-        let session = ready_session(mut state)?
-        call_tool(mut state, .None, mut session, "act", CLICK_ARGS)
-        let refused = call_tool(mut state, .None, mut session, "verify_done", r#"{"win_id":7,"claim":"Placed?"}"#)
-        assert refused.contains(r#""structuredContent":{"verified":false"#) && state.steps_used == 1 && state.decider_calls_used == 3
-        let args = r#"{"win_id":7,"claim":"Placed?","evidence_question":"The order number."}"#
-        let verified = call_tool(mut state, .None, mut session, "verify_done", args)
-        assert verified.contains(r#""structuredContent":{"verified":true"#) && verified.contains("\"extracted_evidence\":\"A-1001\"")
-        assert (state.steps_used, state.decider_calls_used, state.loop_ring.len()) == (0, 0, 0)
+test "mcp: run takes flat steps, goes by the setup of the server, and writes its journal" {
+    let args = r#"{"target":"editor","return_frame":"always","steps":[{"action":"type","referent":"The field.","text":"Ada"},{"action":"key","key":"Tab"}]}"#
+    let setup = McpSetup { journal: .Some("/j"), model: .Local, escalate: .Some(.Small) }
+    let replies: Vec<Vec<NamedAnswer>> = [[found(0, 0.55)], [found(0, 0.9)]]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel(replies) } {
+        let answer = call_tool(setup, "desktop_run", args)?
+        assert answer.contains(r#""status":"Done","completed_steps":2,"total_steps":2"#) && !answer.contains("\"isError\":true")
+        assert answer.contains(r#""last_frame_png_base64":null"#) && answer.contains(r#""type":"image""#)
+        assert [a.model.slug() for a in ModelSpy.asked()] == ["d1-2B", "d1.3"]
+        assert read_journal("/j")?.len() == 8
+    }
+    // A run that stopped is an answer, not an error.
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[found(0, 0.55)]]) } {
+        let answer = call_tool(McpSetup {}, "desktop_run", args.replace("\"always\"", "\"never\",\"model\":\"ultra\",\"escalate\":\"none\""))?
+        assert answer.contains(r#""status":"LowConfidence""#) && !answer.contains("\"isError\":true") && !answer.contains(r#""type":"image""#)
     }
 }
 
-test "mcp: the time between calls costs no budget, and an exhausted one ends the task once" {
-    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing(), replies: [clear_view(0.9), effect(0.95)] }) } {
-        let state = ExecutorState.new(Thresholds {}, Budget { max_steps: 1 })
-        let session = ready_session(mut state)?
-        std.sys.Clock.sleep(std.time.Duration { ns: 600_000_000_000 })
-        assert call_tool(mut state, .None, mut session, "act", CLICK_ARGS).contains("Advanced")
-        let over = call_tool(mut state, .None, mut session, "act", CLICK_ARGS)
-        assert over.contains("budget exhausted: all 1 steps are used") && over.contains("\"isError\":true")
-        assert state.steps_used == 0 && state.loop_ring.len() == 1
+test "mcp: every action has its own parts" {
+    let at = r#""at":{"token":"f0","x":1.5,"y":2.0}"#
+    let cases: Vec<(str, ReflexStep)> = [
+        ("{\"action\":\"click\",\"button\":\"right\",\"clicks\":2,$at}", ReflexStep {
+            action: .Click { button: "right", clicks: 2 }, at: .Some(DirectPoint { token: tok("f0"), x: 1.5, y: 2.0 }),
+        }),
+        (r#"{"action":"double-click","referent":"A."}"#, ReflexStep { action: .DoubleClick {}, referent: "A." }),
+        (r#"{"action":"move","referent":"A.","step_id":"s","expect":"x"}"#, ReflexStep {
+            action: .Move, referent: "A.", step_id: "s", expect: .Some("x"),
+        }),
+        (r#"{"action":"scroll","referent":"A.","dy":-15,"repeat":{"until":"x"}}"#, ReflexStep {
+            action: .Scroll { dy: -15.0 }, referent: "A.", repeat: .Some(RepeatSpec { until: "x", max: 8 }),
+        }),
+        (r#"{"action":"type","text":"a","redact":true}"#, ReflexStep { action: .Type { text: "a", redact: true } }),
+        (r#"{"action":"key","key":"a","mods":["Ctrl"],"ignore_rects":[{"x":1,"y":2,"width":3,"height":4}]}"#, ReflexStep {
+            action: .Key { key: "a", mods: ["Ctrl"] }, ignore_rects: [Rect { x: 1, y: 2, width: 3, height: 4 }],
+        }),
+    ]
+    for (args, step) in cases { assert build_step(decode_args(args)?)? == step }
+    for args in [
+        r#"{"action":"fly"}"#, r#"{"action":"click","text":"x"}"#, r#"{"action":"type","text":"x","key":"a"}"#,
+        r#"{"action":"click","dy":1}"#, r#"{"action":"key","key":"a","button":"left"}"#, r#"{"action":"double-click","clicks":2}"#,
+        r#"{"action":"click","redact":true}"#,
+    ] {
+        assert (try build_step(decode_args(args)?)) is .Err(.InvalidInput { .. })
     }
 }
 
 test "mcp: bad arguments and failures are results the client can read" {
-    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing() }) } {
-        let state = fresh_state()
-        let session = ready_session(mut state)?
-        for (args, said) in [
-            (r#"{"win_id":7}"#, "referent"),
-            (CLICK_ARGS.replace("\"click\"", "\"fly\""), "unknown action"),
-            (CLICK_ARGS.replace("\"safe\"", "\"maybe\""), "risk must be safe or commit"),
-            (CLICK_ARGS.replace("\"step_id\"", "\"step\""), "step"),
-            (CLICK_ARGS, "no reply is scripted"),
+    let run = r#"{"target":"editor","steps":[{"action":"click","referent":"A."}]}"#
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        for (name, args, said) in [
+            ("desktop_run", r#"{"target":"editor"}"#, "steps"),
+            ("desktop_run", r#"{"target":"editor","steps":[]}"#, "no steps"),
+            ("desktop_run", run.replace("click", "fly"), "step 0: unknown action"),
+            ("desktop_run", run.replace("referent", "what"), "what"),
+            ("desktop_run", run, "no reply is scripted"),
+            ("desktop_look", r#"{"target":"nobody"}"#, "nobody"),
+            ("desktop_look", r#"{"target":"editor","model":"huge"}"#, "huge"),
+            ("desktop_look", r#"{"target":"editor","ask":[{"name":"a","kind":"guess","instructions":"x"}]}"#, "unknown kind"),
+            ("desktop_targets", r#"{"x":1}"#, "x"),
         ] {
-            let answer = call_tool(mut state, .None, mut session, "act", args)
+            let answer = call_tool(McpSetup {}, name, args)?
             assert answer.contains("\"isError\":true") && answer.contains(said)
         }
-    }
-}
-
-test "mcp: act_batch returns its counts and writes a trace" {
-    let args = r#"{"win_id":7,"step_id":"b1","expect":"Filled?","risk":"safe","steps":[{"referent":"The Name field.","action":"type","text":"Ada"},{"referent":"","action":"key","key":"Tab"}]}"#
-    let replies: Vec<Vec<NamedAnswer>> = [batch_view([("target_0", 0.9)]), effect(0.95)]
-    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing(), replies }) } {
-        let state = fresh_state()
-        let session = ready_session(mut state)?
-        let answer = call_tool(mut state, .Some("/t.jsonl"), mut session, "act_batch", args)
-        assert answer.contains(r#""structuredContent":{"outcome":{"Advanced":"#)
-        assert answer.contains(r#""grounded_count":1,"applied_count":3,"decider_calls":2"#)
-        let traces = load_traces("/t.jsonl")?
-        assert traces.len() == 1 && traces[0].step_id == "b1" && traces[0].action is .None
-        for (bad, said) in [
-            (args.replace("\"Tab\"", "\"\""), "needs a key"),
-            (args.replace("\"text\"", "\"texts\""), "text"),
-            (r#"{"win_id":7,"expect":"Filled?","risk":"safe","steps":[]}"#, "from 1 to 8 steps"),
-        ] {
-            let refused = call_tool(mut state, .None, mut session, "act_batch", bad)
-            assert refused.contains("\"isError\":true") && refused.contains(said)
-        }
-    }
-}
-
-test "mcp: replay_plan runs a stored plan, and its verified claim ends the task" {
-    let plan = CachedPlan { name: "p", steps: [single("s1")], done_claim: .Some("Saved?"), done_evidence_box: .Some("The banner.") }
-    let done: Vec<NamedAnswer> = [noul("claim_met", 0.95), box_reply("evidence_box", 0.9, 0.9)]
-    let replies: Vec<Vec<NamedAnswer>> = [clear_view(0.9), effect(0.95), done]
-    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing(), replies }) } {
-        save_plan("/p.json", plan)?
-        let state = fresh_state()
-        let session = ready_session(mut state)?
-        let missing = call_tool(mut state, .None, mut session, "replay_plan", r#"{"win_id":7,"plan_path":"/none"}"#)
-        assert missing.contains("\"isError\":true") && missing.contains("cannot read '/none'")
-        let answer = call_tool(mut state, .Some("/t.jsonl"), mut session, "replay_plan", r#"{"win_id":7,"plan_path":"/p.json"}"#)
-        assert answer.contains(r#""structuredContent":{"completed":true,"executed_steps":1,"total_steps":1,"failed_at":null"#)
-        assert (state.steps_used, state.decider_calls_used) == (0, 0) && load_traces("/t.jsonl")?.len() == 1
-    }
-}
-
-test "mcp: verify_done takes visible evidence" {
-    let done: Vec<NamedAnswer> = [noul("claim_met", 0.95), box_reply("evidence_box", 0.9, 0.9)]
-    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedScene(SceneState { frames: changing(), replies: [done] }) } {
-        let state = fresh_state()
-        let session = ready_session(mut state)?
-        let args = r#"{"win_id":7,"claim":"Placed?","evidence_box":"The green banner."}"#
-        let answer = call_tool(mut state, .None, mut session, "verify_done", args)
-        assert answer.contains(r#""structuredContent":{"verified":true"#) && answer.contains(r#""evidence_box_found":0.9"#)
     }
 }

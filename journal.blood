@@ -1,0 +1,77 @@
+/// The run journal: one [[JournalRecord]] a line, only ever appended to.
+namespace skybleed
+
+/// The version of [[JournalRecord]] that this program writes and reads.
+priv const JOURNAL_SCHEMA: u32 = 1
+
+/// Appends `event` as one line to the journal at `path` and returns the record written. The file and the directories
+/// above it are made when missing. The file is locked meanwhile, so `seq` counts up by one from the last record even
+/// when several processes append.
+///
+/// Fails `Decode` when the last line is no record, and then appends nothing.
+pub fn append_journal(path: str, event: JournalEvent) -> JournalRecord needs { std.sys.Fs } fails { JournalError } {
+    make_parent(path) catch { e => fail journal_io("make the directory of", path, e) }
+    let file = std.sys.Fs.open(path, .Append) catch { e => fail journal_io("open", path, e) }
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.lock(file, .Exclusive) catch { e => fail journal_io("lock", path, e) }
+    let text = journal_text(path)?
+    let record = JournalRecord { schema_version: JOURNAL_SCHEMA, seq: last_seq(text)? + 1, event: event.clone() }
+    let start = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+    std.sys.Fs.write_all(file, "$start${std.json.encode(record)}\n") catch { e => fail journal_io("append to", path, e) }
+    record
+}
+
+/// Reads the journal at `path`. Blank lines count for nothing. A missing file fails `Io`, and a line that is no record
+/// of this version, or whose `seq` is not above the one before, fails `Decode` with its number, counted from 1.
+pub fn read_journal(path: str) -> Vec<JournalRecord> needs { std.sys.Fs } fails { JournalError } {
+    let lines = journal_text(path)?.split("\n")
+    let records: Vec<JournalRecord> = []
+    let last: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].trim().is_empty() { continue }
+        let record = decode_record(lines[i], i + 1)?
+        if record.seq <= last {
+            fail JournalError.Decode { line: i + 1, detail: "seq ${record.seq} does not come after $last" }
+        }
+        last = record.seq
+        records.push(record)
+    }
+    records
+}
+
+/// How much of a step's `total` input events is committed once `applied` of them are.
+pub fn input_committed(applied: u64, total: u64) -> InputCommitted {
+    if applied == 0 || total == 0 { .None } else if applied >= total { .All } else { .Partial }
+}
+
+/// The `seq` of the last record in `text`, or 0 when it holds none.
+priv fn last_seq(text: str) -> u64 fails { JournalError } {
+    let lines = text.split("\n")
+    let n = lines.len()
+    while n > 0 && lines[n - 1].trim().is_empty() { n -= 1 }
+    if n == 0 { 0 } else { decode_record(lines[n - 1], n)?.seq }
+}
+
+priv fn decode_record(text: str, line: u64) -> JournalRecord fails { JournalError } {
+    let record = std.json.decode<JournalRecord>(text) catch { bad => fail .Decode { line, detail: bad.format() } }
+    if record.schema_version != JOURNAL_SCHEMA {
+        fail JournalError.Decode { line, detail: "schema_version ${record.schema_version} is not $JOURNAL_SCHEMA" }
+    }
+    record
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(path) catch { std.NotFound {} => return }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+}
+
+priv fn journal_text(path: str) -> str needs { std.sys.Fs } fails { JournalError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail .Io { detail: "cannot read '$path': ${kind.message()}" }
+        std.Malformed { .. } => fail .Io { detail: "'$path' is not UTF-8" }
+    }
+}
+
+priv fn journal_io(what: str, path: str, e: std.sys.IoError) -> JournalError {
+    JournalError.Io { detail: "cannot $what '$path': ${e.kind.message()}" }
+}

@@ -153,6 +153,47 @@ test "decide: an answer that is missing, of another kind or out of range is a fa
     }
 }
 
+/// The URL and the Authorization header of every request so far.
+priv fn sent_to() -> Vec<(str, Option<str>)> needs { http.ClientStubCtrl } {
+    [(r.url.clone(), r.headers.get("Authorization")) for r in http.ClientStubCtrl.requests()]
+}
+
+test "decide: a server on this computer needs no key and gets no header, and any other needs one" {
+    for endpoint in ["http://127.0.0.1:8080/v1", "http://localhost/v1", "http://localhost"] {
+        provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, FULL_REPLY)), Decider.Liquid("", endpoint) } {
+            Decider.decide(full_request())?
+            assert sent_to() == [(endpoint.clone(), Option<str>.None)]
+        }
+    }
+    for endpoint in ["https://localhost/", "http://localhost.example/", "http://127.0.0.1:x@example.com/", "http://10.0.0.1/", ""] {
+        provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, FULL_REPLY)), Decider.Liquid("", endpoint) } {
+            assert (try Decider.decide(full_request())) is .Err(.MissingApiKey)
+            assert sent_to().is_empty()
+        }
+    }
+}
+
+test "tiered: the local model is asked on this computer without the key, the others remotely with it" {
+    let local = "http://127.0.0.1:8080/v1"
+    provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, FULL_REPLY)), Decider.Tiered(.Some(local.clone()), "key-1", LIQUID_ENDPOINT) } {
+        for model in [ModelTier.Local, .Small, .Ultra] {
+            Decider.decide(DecideRequest { model, ..full_request() })?
+        }
+        assert sent_to() == [
+            (local, Option<str>.None), (LIQUID_ENDPOINT.clone(), .Some("Bearer key-1")), (LIQUID_ENDPOINT.clone(), .Some("Bearer key-1")),
+        ]
+        for (i, slug) in [(0u64, "d1-2B"), (1, "d1.3"), (2, "d1.3-ultra")] {
+            assert http.ClientStubCtrl.requests()[i].body is .Json { .. }
+            if http.ClientStubCtrl.requests()[i].body is .Json { data } { assert data.starts_with("{\"model\":\"$slug\"") }
+        }
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, FULL_REPLY)), Decider.Tiered(.None, "", LIQUID_ENDPOINT) } {
+        assert (try Decider.decide(DecideRequest { model: .Local, ..full_request() })) is .Err(.InvalidRequest { .. })
+        assert (try Decider.decide(DecideRequest { model: .Small, ..full_request() })) is .Err(.MissingApiKey)
+        assert sent_to().is_empty()
+    }
+}
+
 test "liquid_api_key_from_env: an empty key is none" {
     provide { std.sys.Env.Test } {
         assert liquid_api_key_from_env() is .None
