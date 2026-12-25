@@ -1,0 +1,14 @@
+/// `skybleed`: Blood-native verified desktop execution layer over `argos`.
+namespace skybleed
+
+pub fn version() -> str {
+    "0.0.1"
+}
+
+pub fn main() -> i32 {
+    if version().len() > 0 { 0 } else { 1 }
+}
+
+test "skybleed version is non-empty" {
+    assert(version().len() > 0)
+}
