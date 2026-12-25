@@ -1,5 +1,5 @@
-/// The `skybleed mcp` server: `desktop_targets`, `desktop_look`, `desktop_run` and `desktop_handoff` as tools over
-/// [[Desktop]] and [[Decider]].
+/// The `skybleed mcp` server: `desktop_targets`, `desktop_look`, `desktop_run`, `desktop_eval` and `desktop_handoff` as
+/// tools over [[Desktop]] and [[Decider]].
 namespace skybleed
 
 @derive(Copy, std.Json)
@@ -54,6 +54,12 @@ priv struct McpStep {
     to_x: Option<f64> = .None
     to_y: Option<f64> = .None
     steps: Option<u32> = .None
+    points: Vec<Pt> = []
+    duration_ms: Option<u32> = .None
+    name: Option<str> = .None
+    code: Option<str> = .None
+    path: Option<str> = .None
+    args: Option<std.json.Value> = .None
     expect: Option<str> = .None
     repeat: Option<RepeatSpec> = .None
     ignore_rects: Vec<Rect> = []
@@ -72,6 +78,19 @@ priv struct McpRunArgs {
     quiet_ms: u64 = 200
     idle_timeout_ms: u64 = 2500
     include_popups: bool = true
+    return_frame: str = "on-stop"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpEvalArgs {
+    target: Option<str> = .None
+    name: str = "<eval>"
+    code: str
+    args: Option<std.json.Value> = .None
+    limits: ScriptLimits = ScriptLimits {}
+    model: Option<str> = .None
+    escalate: Option<str> = .None
     return_frame: str = "on-stop"
 }
 
@@ -103,7 +122,7 @@ priv const LOOK_SCHEMA: str = r#"{"type":"object","properties":{
 priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
 "target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
 "steps":{"type":"array","minItems":1,"items":{"type":"object","properties":{
-"action":{"type":"string","enum":["click","double-click","drag","move","scroll","type","key"]},
+"action":{"type":"string","enum":["click","double-click","drag","path","move","scroll","type","key","script"]},
 "referent":{"type":"string","description":"What to act on, as it looks: The blue 'Save' button at the top right. Of drag: what to take hold of. Leave out for type and key into what has the focus, and for scroll in the middle of the window."},
 "at":{"type":"object","properties":{"token":{"type":"string","description":"token.opaque of the frame that x and y are pixels of."},"x":{"type":"number"},"y":{"type":"number"}},"required":["token","x","y"],"additionalProperties":false,"description":"An exact point instead of a referent. Needs no model."},
 "text":{"type":"string","description":"Text of type. It is added at the caret. With a referent, that is clicked first."},
@@ -111,6 +130,12 @@ priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
 "key":{"type":"string","description":"Key of key, such as Return. With a referent, that is clicked first."},
 "mods":{"type":"array","items":{"type":"string"},"description":"Modifiers held around key: Ctrl, Shift, Alt, Super."},
 "dx":{"type":"number"},"dy":{"type":"number","description":"Of scroll. Positive is down."},
+"points":{"type":"array","minItems":2,"items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"],"additionalProperties":false},"description":"Of path: one stroke with the button held through these frame pixels. Needs no model."},
+"duration_ms":{"type":"integer","minimum":0,"default":0,"description":"Of path: how long the stroke takes. 0 is 16 ms a move, which Chrome draws whole."},
+"code":{"type":"string","description":"Of script: TypeScript, with what desktop_eval gives it."},
+"path":{"type":"string","description":"Of script: the file that the code is in, instead of code."},
+"args":{"description":"Of script: any JSON, which is args in the script."},
+"name":{"type":"string","description":"Of script: its name in errors and records."},
 "button":{"type":"string","enum":["left","right","middle"],"default":"left"},
 "clicks":{"type":"integer","minimum":1,"default":1,"description":"Of click."},
 "to_referent":{"type":"string","description":"Of drag: where to let go, as it looks. Leave out with to_x and to_y."},
@@ -131,6 +156,17 @@ priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
 "return_frame":{"type":"string","enum":["on-stop","always","never"],"default":"on-stop","description":"When to return the last frame as a PNG image. on-stop: when not all steps are done."}
 },"required":["target","steps"],"additionalProperties":false}"#
 
+priv const EVAL_SCHEMA: str = r#"{"type":"object","properties":{
+"target":{"type":"string","description":"A target ID from desktop_targets, such as win:1. Without it the script begins on the one with the focus."},
+"name":{"type":"string","default":"<eval>","description":"The script's name in errors and records."},
+"code":{"type":"string","description":"TypeScript without imports. Its top-level return is the result, in value_json."},
+"args":{"description":"Any JSON, which is args in the script."},
+"limits":{"type":"object","properties":{"max_steps":{"type":"integer","minimum":0,"default":500000},"timeout_ms":{"type":"integer","minimum":0,"default":30000},"max_host_calls":{"type":"integer","minimum":0,"default":128},"max_decider_calls":{"type":"integer","minimum":0,"default":24},"max_source_bytes":{"type":"integer","minimum":0,"default":262144}},"additionalProperties":false},
+"model":{"type":"string","enum":["local","small","ultra"],"description":"Instead of the server's model."},
+"escalate":{"type":"string","enum":["small","ultra","none"],"description":"The model that takes a second look for an unsure box, instead of the server's."},
+"return_frame":{"type":"string","enum":["on-stop","always","never"],"default":"on-stop","description":"When to return the last frame as a PNG image. on-stop: when the script fails."}
+},"required":["code"],"additionalProperties":false}"#
+
 priv const HANDOFF_SCHEMA: str = r#"{"type":"object","properties":{
 "target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
 "reason":{"type":"string","description":"What the human is to do."}
@@ -150,6 +186,11 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         "Take planned steps in a window at full speed. Steps up to the next one with expect, repeat or at go out in one burst: all their referents are found before the first step and must not move meanwhile, such as the fields of a form. A referent that only shows up after an earlier step is looked for again then. Stops at the first step that does not work, with a status (Done, TargetNotFound, LowConfidence, NoEffect, LoopDetected, StaleExhausted, BudgetExhausted, TargetLost, Locked). The steps before completed_steps are complete; input_committed tells whether the input at stopped_at was applied (None, Partial, All), so go on from there and do not repeat applied input.",
         mcp.Schema.parse(RUN_SCHEMA)?,
     )
+    let eval_tool = mcp.Tool.new(
+        "desktop_eval",
+        "Run a script in a window: for shapes, loops, arithmetic, and whatever depends on what is seen on the way. Only d1 calls ask the decision model; a script without them needs none. A script that fails is ok: false with its error, and events_applied tells what it had done, so do not repeat that.\n\n${skybleed_dts()}",
+        mcp.Schema.parse(EVAL_SCHEMA)?,
+    )
     let handoff_tool = mcp.Tool.new(
         "desktop_handoff", "Hand a window to a human. Nothing else ever does that.", mcp.Schema.parse(HANDOFF_SCHEMA)?,
     )
@@ -157,13 +198,14 @@ priv fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         targets_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
         look_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) }),
         run_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
+        eval_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
         handoff_tool.with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(false) }),
     ])?
 }
 
 priv fn mcp_session() -> mcp.Session fails { mcp.Error } {
     let settings = mcp.Session.Config {
-        instructions: .Some("skybleed acts in the windows of a desktop by how things look. You plan; desktop_run takes as many steps at one go as you can foresee. Put expect only on the steps whose effect you must be sure of."),
+        instructions: .Some("skybleed acts in the windows of a desktop by how things look. You plan; desktop_run takes as many steps at one go as you can foresee, and desktop_eval runs a script where steps are not enough. Put expect only on the steps whose effect you must be sure of."),
         ..mcp.Session.Config.new("skybleed", version())
     }
     mcp.Session.new(move settings, mcp_catalog()?)?
@@ -192,6 +234,7 @@ priv fn run_mcp_tool(setup: McpSetup, name: str, args: str) -> mcp.Tool.Result
             }
             "desktop_look" => mcp_look(setup, decode_args(args)?)?
             "desktop_run" => mcp_run(setup, decode_args(args)?)?
+            "desktop_eval" => mcp_eval(setup, decode_args(args)?)?
             "desktop_handoff" => {
                 let a: McpHandoffArgs = decode_args(args)?
                 mcp.Tool.Result.structured(desktop_handoff(TargetId { value: a.target.clone() }, a.reason)?)?
@@ -251,6 +294,25 @@ priv fn mcp_run(setup: McpSetup, a: McpRunArgs) -> mcp.Tool.Result
     with_image(mcp.Tool.Result.structured(result)?, png)
 }
 
+priv fn mcp_eval(setup: McpSetup, a: McpEvalArgs) -> mcp.Tool.Result
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { ReflexError, mcp.Error }
+{
+    let result = desktop_eval(DesktopEvalRequest {
+        target: if a.target is .Some(id) { .Some(TargetId { value: id.clone() }) } else { .None },
+        name: a.name.clone(),
+        code: a.code.clone(),
+        args_json: if a.args is .Some(v) { v.encode() } else { "{}" },
+        limits: a.limits,
+        default_model: if a.model is .Some(m) { parse_model(m)? } else { setup.model },
+        escalate_model: if a.escalate is .Some(m) { parse_escalate(m)? } else { setup.escalate },
+        return_frame: parse_return_frame(a.return_frame)?,
+        journal_path: setup.journal.clone(),
+    })?
+    let png = std.mem.replace(mut result.last_frame_png_base64, .None)
+    with_image(mcp.Tool.Result.structured(result)?, png)
+}
+
 /// `result` with `png` as an image that the client can see, where the text of it would only cost tokens.
 priv fn with_image(move result: mcp.Tool.Result, png: Option<str>) -> mcp.Tool.Result {
     if png is .Some(data) {
@@ -295,7 +357,7 @@ priv fn build_action(s: McpStep) -> Action fails { ReflexError } {
     if kind != "scroll" && (s.dx is .Some(_) || s.dy is .Some(_)) {
         fail invalid("'$kind' takes no dx and no dy")
     }
-    if !(kind is "click" | "double-click" | "drag") && s.button is .Some(_) {
+    if !(kind is "click" | "double-click" | "drag" | "path") && s.button is .Some(_) {
         fail invalid("'$kind' takes no button")
     }
     if kind != "click" && s.clicks is .Some(_) {
@@ -304,7 +366,18 @@ priv fn build_action(s: McpStep) -> Action fails { ReflexError } {
     if kind != "drag" && (!s.to_referent.is_empty() || s.to_x is .Some(_) || s.to_y is .Some(_) || s.steps is .Some(_)) {
         fail invalid("'$kind' takes no to_referent, to_x, to_y and steps")
     }
+    if kind != "path" && (!s.points.is_empty() || s.duration_ms is .Some(_)) {
+        fail invalid("'$kind' takes no points and no duration_ms")
+    }
+    if kind != "script" && (s.name is .Some(_) || s.code is .Some(_) || s.path is .Some(_) || s.args is .Some(_)) {
+        fail invalid("'$kind' takes no name, code, path and args")
+    }
     match kind {
+        "path" => .Path { points: s.points.clone(), button: s.button.clone() ?? "left", duration_ms: s.duration_ms ?? 0 }
+        "script" => .Script {
+            name: s.name.clone() ?? "<step>", code: s.code.clone() ?? "", path: s.path.clone(),
+            args_json: if s.args is .Some(v) { v.encode() } else { "{}" },
+        }
         "drag" => .Drag {
             to_referent: s.to_referent.clone(), to_x: s.to_x, to_y: s.to_y, button: s.button.clone() ?? "left", steps: s.steps ?? 8,
         }
@@ -314,7 +387,7 @@ priv fn build_action(s: McpStep) -> Action fails { ReflexError } {
         "scroll" => .Scroll { dx: s.dx ?? 0.0, dy: s.dy ?? 0.0 }
         "type" => .Type { text: s.text.clone() ?? "", redact: s.redact }
         "key" => .Key { key: s.key.clone() ?? "", mods: s.mods.clone() }
-        _ => fail invalid("unknown action '$kind', expected click, double-click, drag, move, scroll, type or key")
+        _ => fail invalid("unknown action '$kind', expected click, double-click, drag, path, move, scroll, type, key or script")
     }
 }
 

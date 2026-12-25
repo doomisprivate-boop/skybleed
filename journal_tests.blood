@@ -32,9 +32,15 @@ priv fn journal_events() -> Vec<JournalEvent> {
             run_id: "r", step_index: 0, quiet: false, token, changed_rects: [area], damage_overflow: true,
             ignored_updates: 3, timestamp_ms: 5,
         },
+        .ScriptStarted { run_id: "r", name: "a.ts", target_id: "w7", code_bytes: 9, timestamp_ms: 6 },
+        .ScriptEnded {
+            run_id: "r", name: "a.ts", ok: false, host_calls: 3, decider_calls: 1, cost_usd: 0.5, elapsed_ms: 7, error: .Some("Error: x"),
+            timestamp_ms: 7,
+        },
+        .ScriptEnded { run_id: "r", name: "a.ts", ok: true, host_calls: 0, decider_calls: 0, cost_usd: 0.0, elapsed_ms: 0, timestamp_ms: 8 },
         .RunStopped {
             run_id: "r", status: .StaleExhausted, stopped_at_step: .Some(1), input_committed: .Partial, events_applied: 2,
-            reason: "stale", total_decider_calls: 1, total_cost_usd: 0.5, elapsed_ms: 60, timestamp_ms: 6,
+            reason: "stale", total_decider_calls: 1, total_cost_usd: 0.5, elapsed_ms: 60, timestamp_ms: 9,
         },
     ]
 }
@@ -44,11 +50,11 @@ test "journal: every kind of event reads back as it was, one line each, seq coun
         let events = journal_events()
         let written: Vec<JournalRecord> = []
         for event in events { written.push(append_journal("/runs/today/r.jsonl", event)?) }
-        assert [r.seq for r in written] == [1, 2, 3, 4, 5, 6]
+        assert [r.seq for r in written] == [i for i in 1u64..=9]
         assert [r.event.clone() for r in written] == events
         assert read_journal("/runs/today/r.jsonl")? == written
         let text = std.sys.Fs.read_text("/runs/today/r.jsonl")?
-        assert text.ends_with("}\n") && text.trim().split("\n").len() == 6
+        assert text.ends_with("}\n") && text.trim().split("\n").len() == 9
     }
 }
 

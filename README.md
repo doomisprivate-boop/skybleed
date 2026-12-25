@@ -1,23 +1,24 @@
 # skybleed
 
-Blood-native god-mode MCP & CLI desktop reflex runner powered by Liquid AI decision models (`d1.3` -> `d1.3-ultra` default, with an optional local `LiquidAI/d1-2B` CUDA loopback sidecar).
+Blood-native god-mode MCP & CLI desktop reflex runner powered by Liquid AI decision models (`d1.3` -> `d1.3-ultra` default, with an optional local `LiquidAI/d1-2B` CUDA loopback sidecar) and an embedded pure-Blood [PsychoScript](https://github.com/anomalyco/psychoscript) TypeScript VM.
 
-Stack: **[bwl](https://github.com/ribelo/bwl)** (pure-Blood Wayland protocol/compositor) -> **[argos](https://github.com/ribelo/argos)** (headless virtual Wayland WM per agent) or **niri** (physical Wayland desktop via `bwl` bindings) -> **skybleed** (fast visual reflex executor over `service Desktop` + `service Decider`).
+Stack: **[bwl](https://github.com/ribelo/bwl)** (pure-Blood Wayland protocol/compositor) -> **[argos](https://github.com/ribelo/argos)** (headless virtual Wayland WM per agent) or **niri** (physical Wayland desktop via `bwl` bindings) -> **skybleed** (fast visual reflex executor + in-process TypeScript automation over `service Desktop` + `service Decider`).
 
-Release binary: **3.7 MB** static-except-`libc.so.6` (pure-Blood HTTPS/TLS 1.3, Wayland screencopy + virtual pointer/keyboard client, PNG encoder, JSON-RPC, MCP stdio, `SCM_RIGHTS` memfd frame reader, zero `unsafe`, zero internal LLM planner, zero Python/GPU dependencies inside the binary).
+Release binary: **8.2 MB** static-except-glibc (`libc.so.6` + `libm.so.6`, pure-Blood HTTPS/TLS 1.3, Wayland screencopy + virtual pointer/keyboard client, PNG encoder, JSON-RPC, MCP stdio, `SCM_RIGHTS` memfd frame reader, in-process PsychoScript VM, zero `unsafe` in `skybleed`, zero internal LLM planner, zero Python/GPU dependencies inside the binary).
 
 ## Why
 
-- **Pure reflex runner, zero internal LLM planner:** your calling agent (Codex, Claude Code, OpenCode, Mr. Robot) or your terminal is the planner. `skybleed` executes grounded visual step bursts (`run`), short pure-`d1` goal sprints (`do`), and MCP calls at full speed over `service Desktop`, stopping cleanly with structured handback state only on simple anti-stupidity guards (`Done`, `TargetNotFound`, `LowConfidence`, `NoEffect`, `LoopDetected`, `StaleExhausted`, `BudgetExhausted`, `TargetLost`, `Locked`).
-- **Two first-class pure-Blood `service Desktop` backends** (zero `grim`, zero `wtype`, zero `uinput`, zero `libwayland`, zero backend identifiers in `reflex.blood`):
+- **Pure reflex runner + embedded TypeScript, zero internal LLM planner:** your calling agent (Codex, Claude Code, OpenCode, Mr. Robot) or your terminal is the planner. `skybleed` executes grounded visual step bursts (`run`), continuous paced `Path` strokes, in-process TypeScript scripts (`eval` / `desktop_eval`, or pinned `script` steps inside `desktop_run`), and short pure-`d1` goal sprints (`do`) over `service Desktop`.
+- **Zero-`d1` direct execution out of the box:** `Decider` initializes lazily. Scripts that only call `desktop.*` (and direct coordinate/key/path commands) run with **zero `LIQUID_API_KEY`**, zero local sidecar, and zero model calls (~0.25 ms warm script startup in MCP, ~1 µs cached host call).
+- **Two first-class pure-Blood `service Desktop` backends** (zero `grim`, zero `wtype`, zero `uinput`, zero `libwayland`, zero backend identifiers in `reflex*.blood` / `script*.blood`):
   - **`DesktopArgos` (`--backend argos`):** direct `agent.sock` + `SCM_RIGHTS` memfd, atomic `expect_seq` + `input_batch`, `damage_rects` + exact pixel-diff rebase for Chromium `wl_shm`.
   - **`DesktopNiri` (`--backend niri`):** direct `$NIRI_SOCKET` JSON IPC + pure-Blood Wayland client over `bwl` (`zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1` v2 per-output `motion_absolute` with HiDPI scaling, `zwp_virtual_keyboard_manager_v1` with `bwl.MINIMAL_XKB_KEYMAP`).
   - **`DesktopReplay`:** deterministic fault-injecting test layer + cap-keyed conformance suite (`skybleed conformance`).
 - **Speed & accuracy primitives:**
-  - Consecutive steps without intermediate `expect` / `repeat` / `at` / `drag` ground ALL their referents in **one** multi-`box` decision call and inject atomically.
-  - Optional `expect` verification (skip for max speed), bounded `repeat: { until, max }`, visual & coordinate `drag`, and raw-pixel `at: { token, x, y }` escape hatch.
+  - Continuous `Path` input event: 1 `Down`, N paced `Move`s (16 ms default calibrated against Chrome 60 Hz pointermove coalescing: 62/64 points delivered vs 1/64 at 0 ms), 1 `Up`.
+  - Embedded PsychoScript VM (`desktop.*` + `d1.*` in frame pixels, lazy frame cache reused across consecutive `d1.*`/`desktop.pixel()` calls, `ps.Limits` instruction cap halting infinite loops, `ScriptStarted`/`ScriptEnded` JSONL journal records).
+  - Consecutive steps without intermediate `expect` / `repeat` / `at` / `drag` / `path` / `script` ground ALL their referents in **one** multi-`box` decision call and inject atomically.
   - Zero-damage settle is deterministically `NoEffect`; 16-entry masked 8x8 BLAKE3 tile-hash loop ring prevents clicking dead pixels forever.
-  - Append-only JSONL run journal (`--journal`) for offline calibration, replay, and inspection.
 
 ## Empirical Benchmark (`docs/phase0-eval.md`)
 
@@ -44,23 +45,37 @@ nix develop --accept-flake-config -c blood build --opt 3 skybleed.main -o skyble
 
 ## Quickstart (Terminal CLI & MCP)
 
-Default decider routing is hosted `d1.3` -> escalate to `d1.3-ultra` (`LIQUID_API_KEY`). Add `--local` to route Tier 0 through an optional local `LiquidAI/d1-2B` loopback sidecar (`sidecar/sidecar.py`).
+Default decider routing is hosted `d1.3` -> escalate to `d1.3-ultra` (`LIQUID_API_KEY`). Add `--local` to route Tier 0 through an optional local `LiquidAI/d1-2B` loopback sidecar (`sidecar/sidecar.py`). `desktop.*`-only scripts and direct inputs need no key at all.
 
 ```sh
-export LIQUID_API_KEY="liquid_..."
+# Print TypeScript declarations for embedded scripts
+skybleed types > skybleed.d.ts
 
-# Plain-text steps directly on your live niri desktop (or pass --backend argos --socket PATH)
+# Mode A1: run an in-process TypeScript script (works with NO LIQUID_API_KEY if only using desktop.*)
+skybleed eval --backend niri --code '
+  const pts: Pt[] = [];
+  for (let i = 0; i <= 32; i++) {
+    const a = (i / 32) * Math.PI * 2;
+    pts.push({ x: 640 + Math.cos(a) * 140, y: 400 + Math.sin(a) * 140 });
+  }
+  desktop.path(pts);
+  return pts.length;
+'
+
+# Mode A2: mix visual d1 steps and pinned TypeScript scripts in one burst
+export LIQUID_API_KEY="liquid_..."
+skybleed run --backend niri \
+  "click Freedraw tool icon" \
+  "script draw_circle.ts" \
+  "click Selection tool icon"
+
+# Plain-text steps directly on your live niri desktop (or --backend argos --socket PATH)
 skybleed run --backend niri \
   "click 'One way'" \
   "click 'Where to?'" \
   "type Zurich" \
   "click 'Zurich Airport ZRH'" \
   "click blue 'Search' button | expect Did flight results appear?"
-
-# Visual drag (boxes, arrows, sliders)
-skybleed run --backend niri \
-  "click Arrow tool icon" \
-  "drag 'the Agent rectangle' to 'the skybleed rectangle'"
 
 # Short pure-d1 goal-directed sprint (zero outer LLM)
 skybleed do --backend niri --max-steps 8 \
@@ -71,22 +86,15 @@ skybleed targets --backend niri
 skybleed look --backend niri --image
 skybleed conformance --backend niri
 
-# Run as a pure 4-tool MCP server over stdio:
-#   desktop_targets, desktop_look, desktop_run, desktop_handoff
+# Run as a pure 5-tool MCP server over stdio:
+#   desktop_targets, desktop_look, desktop_run, desktop_eval, desktop_handoff
 skybleed mcp --backend argos --socket "$XDG_RUNTIME_DIR/argos/demo/agent.sock" --journal run.jsonl
 skybleed mcp --backend niri --journal run.jsonl
 ```
 
-Optional local Tier 0 `LiquidAI/d1-2B` CUDA loopback sidecar (`sidecar/sidecar.py`, ~3.8 GiB VRAM, zero Python/GPU deps in the Blood binary):
-
-```sh
-# Start sidecar on 127.0.0.1:8712, then pass --local (escalates to d1.3-ultra on low confidence)
-skybleed run --backend niri --local "click Save"
-skybleed mcp --backend argos --socket "$XDG_RUNTIME_DIR/argos/demo/agent.sock" --local
-```
-
 ## Architecture
 
-Strictly two narrow Blood `service` boundaries:
+Strictly two narrow Blood `service` boundaries + embedded pure-Blood PsychoScript (`vendor/psychoscript`, `caps: []`, zero FFI):
 - `Desktop` (`desktop_types.blood`): `DesktopArgos` (`desktop_argos.blood` over `ArgosTransport`), `DesktopNiri` (`desktop_niri.blood` over `NiriTransport` + `bwl`), `DesktopReplay` (`desktop_replay.blood` fault-injecting test layer + `desktop_conformance.blood`), and future `DesktopBleed`.
-- `Decider` (`decider_types.blood`, `decider.blood`): `Decider.Tiered` routing `Small` (`d1.3`) / `Ultra` (`d1.3-ultra`) / optional `Local` (`d1-2B` loopback sidecar).
+- `Decider` (`decider_types.blood`, `decider.blood`): lazy `Decider.Tiered` routing `Small` (`d1.3`) / `Ultra` (`d1.3-ultra`) / optional `Local` (`d1-2B` loopback sidecar).
+- `script.blood` (`script_types.blood`): in-process PsychoScript VM exposing `desktop.*` and `d1.*` over `Desktop` + `Decider`.

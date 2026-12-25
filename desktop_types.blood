@@ -119,11 +119,21 @@ pub struct Settled {
     pub ignored_updates: u64 = 0
 }
 
+/// One 2D point in `basis` frame pixel coordinates.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct Pt {
+    pub x: f64
+    pub y: f64
+}
+
 /// One input event addressed in `basis` frame pixel coordinates.
 @derive(std.Json, std.Eq, std.Show)
 pub enum DesktopEvent {
     Click { x: f64, y: f64, button: str = "left", clicks: u32 = 1 }
     Drag { x1: f64, y1: f64, x2: f64, y2: f64, button: str = "left", steps: u32 = 8 }
+    /// Continuous stroke: one button press at `points[0]`, paced moves through `points[1..]`, and one release.
+    /// When `duration_ms == 0`, defaults to 16 ms per move (1 Chrome 60 Hz frame, preventing pointermove coalescing).
+    Path { points: Vec<Pt>, button: str = "left", duration_ms: u32 = 0 }
     Move { x: f64, y: f64 }
     Scroll { x: f64, y: f64, dx: f64, dy: f64 }
     Type { text: str, redact: bool = false }

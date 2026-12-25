@@ -1,5 +1,5 @@
-/// The `skybleed` program: looks at the windows of a niri or an argos session, takes planned steps in them, goes for a goal there, or
-/// serves that to MCP clients.
+/// The `skybleed` program: looks at the windows of a niri or an argos session, takes planned steps in them, goes for a goal
+/// there, runs scripts, or serves that to MCP clients.
 namespace skybleed
 
 priv const EXIT_FAILURE: u8 = 1
@@ -9,7 +9,7 @@ pub fn version() -> str {
     "0.0.1"
 }
 
-/// Exits 0 on success, 1 when a run stopped before its last step or its goal, or on a failure, 2 on bad usage.
+/// Exits 0 on success, 1 when a run stopped before its last step or its goal, a script failed, or on a failure, 2 on bad usage.
 pub fn main() -> u8
     needs {
         std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Unix, std.sys.Net,
@@ -30,11 +30,13 @@ pub fn main() -> u8
         }
     }
     let (backend, access) = match command {
-        .Look { backend, access, .. } | .Run { backend, access, .. } | .Do { backend, access, .. } | .Mcp { backend, access, .. } => {
+        .Look { backend, access, .. } | .Run { backend, access, .. } | .Do { backend, access, .. }
+        | .Eval { backend, access, .. } | .Mcp { backend, access, .. } => {
             (backend.clone(), access.clone())
         }
         .Targets { backend } | .Handoff { backend, .. } | .Conformance { backend, .. } => (backend.clone(), ModelAccess {})
         .Journal { path } => return print_journal(path)
+        .Types => return print_out(skybleed_dts(), 0)
     }
     // Only a question to a hosted model needs the key, so a missing one fails there.
     let api_key = liquid_api_key_from_env() ?? ""
@@ -91,6 +93,21 @@ priv fn run_command(command: CliCommand) -> u8
                 return_frame,
                 journal_path: journal.clone(),
             })?)
+            .Eval { target, script, args_json, journal, model, escalate, return_frame, .. } => {
+                let (name, code) = load_script(script)?
+                let result = desktop_eval(DesktopEvalRequest {
+                    target: target.clone(),
+                    name,
+                    code,
+                    args_json: args_json.clone(),
+                    default_model: model,
+                    escalate_model: escalate,
+                    return_frame,
+                    journal_path: journal.clone(),
+                })?
+                std.sys.Stdio.eprintln(eval_summary(result))
+                print_json(result, if result.ok { 0 } else { EXIT_FAILURE })
+            }
             .Handoff { target, reason, .. } => {
                 let result = desktop_handoff(pick_target(target)?, reason)?
                 print_json(result, if result.handed_off { 0 } else { EXIT_FAILURE })
@@ -105,6 +122,7 @@ priv fn run_command(command: CliCommand) -> u8
                 0
             }
             .Journal { path } => print_journal(path)
+            .Types => print_out(skybleed_dts(), 0)
         }
     } catch {
         mcp.Error { message, .. } | mcp.stdio.Error { message, .. } => {

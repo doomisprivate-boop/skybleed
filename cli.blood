@@ -12,6 +12,9 @@ pub fn cli_usage() -> str {
           [--return-frame on-stop|always|never] STEP... | --steps-json FILE
       do [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
           [--return-frame on-stop|always|never] GOAL
+      eval [SESSION] [--target ID] [--args JSON] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+          [--return-frame on-stop|always|never] --file FILE | --code CODE
+      types
       handoff [SESSION] [--target ID] --reason TEXT
       conformance [SESSION] [--target ID]
       journal --path FILE
@@ -33,11 +36,16 @@ pub fn cli_usage() -> str {
       press KEY, such as Enter or Ctrl+Shift+P
       scroll down|up|left|right [N] [on WHAT]
       drag WHAT to WHAT, where each may also be a point X,Y in pixels of the window
+      script FILE [ARGS], where ARGS is JSON
     and may end in " | expect QUESTION", which is asked once the step is taken. WHAT tells how the thing looks. Quotes
     around TEXT or WHAT keep words such as into and to from being taken for the step's own.
 
     do goes for a goal by itself, one step at a time, such as do "Search for flights from Warsaw to Zurich".
     It takes at most 12 steps, or as many as --max-steps tells.
+
+    eval runs a script in TypeScript, such as eval --code 'desktop.key("Return"); return desktop.settle().quiet'. What it can
+    use is what types prints: desktop acts, d1 asks the decision model, and args is the JSON of --args. A script without d1
+    needs no model and no key. It exits with 0 when the script ends well, and with 1 when it fails.
 
     run also takes its steps from a JSON file, such as
     [{"referent":"The Name field.","action":{"Type":{"text":"Ada"}}},
@@ -88,6 +96,14 @@ pub enum StepSource {
     Given { steps: Vec<ReflexStep> }
 }
 
+/// Where a script comes from.
+@derive(std.Eq, std.Show)
+pub enum ScriptSource {
+    File { path: str }
+    /// The command line.
+    Given { code: str }
+}
+
 /// A parsed command line. Without a target it is for the one that [[pick_target]] finds.
 @derive(std.Eq, std.Show)
 pub enum CliCommand {
@@ -114,6 +130,19 @@ pub enum CliCommand {
         escalate: Option<ModelTier>
         return_frame: ReturnFrameMode
     }
+    Eval {
+        backend: BackendChoice
+        access: ModelAccess
+        target: Option<TargetId>
+        script: ScriptSource
+        args_json: str
+        journal: Option<str>
+        model: ModelTier
+        escalate: Option<ModelTier>
+        return_frame: ReturnFrameMode
+    }
+    /// The declarations of what a script can use.
+    Types
     Handoff { backend: BackendChoice, target: Option<TargetId>, reason: str }
     Conformance { backend: BackendChoice, target: Option<TargetId> }
     Journal { path: str }
@@ -132,7 +161,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
         fail invalid("unexpected argument '${words[0]}'")
     }
     // Taken only where they apply, so that they are refused elsewhere.
-    let (access, model) = if name is "look" | "run" | "do" | "mcp" { take_models(mut options)? } else { (ModelAccess {}, ModelTier.Small) }
+    let (access, model) = if name is "look" | "run" | "do" | "eval" | "mcp" { take_models(mut options)? } else { (ModelAccess {}, ModelTier.Small) }
     let command: CliCommand = match name {
         "targets" => .Targets { backend: take_backend(mut options)? }
         "look" => .Look {
@@ -164,6 +193,18 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
             return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
         }
+        "eval" => .Eval {
+            backend: take_backend(mut options)?,
+            access,
+            target: take_target(mut options),
+            script: script_source(optional(mut options, "--file")?, optional(mut options, "--code")?)?,
+            args_json: json_args(options.remove("--args") ?? "{}")?,
+            journal: options.remove("--journal"),
+            model,
+            escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
+            return_frame: parse_return_frame(options.remove("--return-frame") ?? "on-stop")?,
+        }
+        "types" => .Types
         "handoff" => .Handoff {
             backend: take_backend(mut options)?,
             target: take_target(mut options),
@@ -195,6 +236,20 @@ priv fn step_source(file: Option<str>, words: Vec<str>) -> StepSource fails { Re
         .None if words.is_empty() => fail invalid("missing steps, or --steps-json")
         .None => .Given { steps: [parse_plain_step(w)? for w in words] }
     }
+}
+
+priv fn script_source(file: Option<str>, code: Option<str>) -> ScriptSource fails { ReflexError } {
+    match (file, code) {
+        (.Some(path), .None) => .File { path: path.clone() }
+        (.None, .Some(text)) => .Given { code: text.clone() }
+        _ => fail invalid("a script comes either from --file or from --code")
+    }
+}
+
+/// `text`, once it is known to be JSON.
+priv fn json_args(text: str) -> str fails { ReflexError } {
+    let _ = std.json.Value.parse(text) catch { bad => fail invalid("the args of the script are no JSON: ${bad.format()}") }
+    text.clone()
 }
 
 priv fn one_goal(words: Vec<str>) -> str fails { ReflexError } {
@@ -248,7 +303,7 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
                 ""
             }
             "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
-            | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--backend" | "--niri-socket"
+            | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"
             | "--wayland-display" => match given {
                 .Some(value) => value.clone()
                 .None => {
@@ -357,6 +412,14 @@ priv fn pick_target(given: Option<TargetId>) -> TargetId needs { Desktop } fails
     targets[targets.find_index({ t => t.focused }) ?? 0].id.clone()
 }
 
+/// What a script logged and how it ended, for people.
+priv fn eval_summary(result: DesktopEvalResult) -> str {
+    let told = ""
+    for line in result.logs { told.push("$line\n") }
+    let end = if result.error is .Some(e) { "failed: $e" } else { "done" }
+    "$told$end (${result.events_applied} events, ${result.decider_calls} decisions, ${result.elapsed_ms} ms)"
+}
+
 /// The steps that a run took and how it ended, one a line, for people.
 priv fn run_summary(result: DesktopRunResult) -> str {
     let told = ""
@@ -395,8 +458,9 @@ pub fn parse_plain_step(raw: str) -> ReflexStep fails { ReflexError } {
         "press" | "key" => ReflexStep { action: parse_chord(rest, whole)? }
         "scroll" => parse_scroll(rest, whole)?
         "drag" => parse_drag(rest, whole)?
+        "script" => ReflexStep { action: parse_script(rest, whole)? }
         _ => fail invalid(
-            "step '$whole': unknown action '$verb', expected click, double-click, right-click, middle-click, move, type, press, scroll or drag",
+            "step '$whole': unknown action '$verb', expected click, double-click, right-click, middle-click, move, type, press, scroll, drag or script",
         )
     }
     step.expect = expect
@@ -502,6 +566,15 @@ priv fn parse_drag(rest: str, whole: str) -> ReflexStep fails { ReflexError } {
     aimed_step(action, from, whole)?
 }
 
+/// Reads `FILE ARGS`, where the arguments may be left out.
+priv fn parse_script(rest: str, whole: str) -> Action fails { ReflexError } {
+    let bare = rest.trim()
+    let end = quoted_end(bare, 0) ?? first_word(bare).0.len()
+    let given = bare[end..bare.len()].trim()
+    let args_json = json_args(if given.is_empty() { "{}" } else { given }) catch { e => fail invalid("step '$whole': ${error_text(e)}") }
+    .Script { path: .Some(step_part(bare[0..end], "file of the script", whole)?), args_json }
+}
+
 /// The two numbers in `X,Y`.
 priv fn plain_point(text: str) -> Option<(f64, f64)> {
     let parts = text.split(",")
@@ -579,6 +652,14 @@ priv fn load_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Refl
         std.Malformed { .. } => fail invalid("'$path' is not UTF-8")
     }
     std.json.decode<T>(text) catch { bad => fail invalid("'$path': ${bad.format()}") }
+}
+
+/// The code of the script that `source` names, and a name for it.
+priv fn load_script(source: ScriptSource) -> (str, str) needs { std.sys.Fs } fails { ReflexError } {
+    match source {
+        .File { path } => (path.clone(), read_script(path)?)
+        .Given { code } => ("<eval>", code.clone())
+    }
 }
 
 /// Tells how many records the journal at `path` holds, and how each of its runs ended.

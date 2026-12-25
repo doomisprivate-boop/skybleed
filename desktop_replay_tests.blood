@@ -154,3 +154,12 @@ test "DesktopReplay: noise rebases or is Stale by the guard" {
         }
     }
 }
+
+test "DesktopReplay: a path is one event" {
+    provide { DesktopReplay(replay_scene(isolated_caps())) } {
+        let stroke: Vec<DesktopEvent> = [.Path { points: [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.0, y: 4.5 }], duration_ms: 40 }]
+        assert Desktop.act(editor(), tok("f1"), stroke, .None)? is .Applied { applied: 1, .. }
+        assert ReplaySpy.snapshot().calls
+            == [r#"act editor @f1 [{"Path":{"points":[{"x":1.0,"y":2.0},{"x":3.0,"y":4.5}],"button":"left","duration_ms":40}}] "None""#]
+    }
+}

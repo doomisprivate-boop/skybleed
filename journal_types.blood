@@ -87,6 +87,24 @@ pub enum JournalEvent {
         ignored_updates: u64 = 0
         timestamp_ms: u64
     }
+    ScriptStarted {
+        run_id: str
+        name: str
+        target_id: str
+        code_bytes: u64
+        timestamp_ms: u64
+    }
+    ScriptEnded {
+        run_id: str
+        name: str
+        ok: bool
+        host_calls: u32
+        decider_calls: u32
+        cost_usd: f64
+        elapsed_ms: u64
+        error: Option<str> = .None
+        timestamp_ms: u64
+    }
     RunStopped {
         run_id: str
         status: RunStopStatus

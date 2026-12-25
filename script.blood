@@ -1,0 +1,734 @@
+/// Embedded scripts: TypeScript in a VM of its own that acts through [[Desktop]] and looks through [[Decider]], and through
+/// nothing else.
+///
+/// The decision model is only asked where a script calls `d1`, so any other script needs none.
+namespace skybleed
+
+/// Most nesting of a value that a script passes on or returns.
+priv const SCRIPT_DEPTH: u64 = 64
+
+/// Most items in an array of a script.
+priv const SCRIPT_ARRAY: u64 = 65_536
+
+/// What comes before the script's own code, on its first line so that lines are counted from there.
+priv const SCRIPT_START: str = "const __script = () => {"
+
+/// What comes after the script's own code. It makes `desktop`, `d1` and `args` out of the host functions, which take and
+/// return JSON, runs the script, and leaves the JSON of what it returns.
+priv const SCRIPT_END: str = r#"
+};
+const __go = (event, opts) => JSON.parse(__act(JSON.stringify([event]), JSON.stringify(opts?.guard ?? "None"), true));
+const __d1 = (question, opts, must) =>
+  JSON.parse(__ask(JSON.stringify([{ name: "it", ...question }]), JSON.stringify(opts ?? {}), must === true)).it;
+const desktop = Object.freeze({
+  click(x, y, opts) {
+    return __go({ Click: { x, y, button: opts?.button, clicks: opts?.clicks } }, opts);
+  },
+  doubleClick(x, y, opts) {
+    return __go({ Click: { x, y, button: opts?.button, clicks: 2 } }, opts);
+  },
+  drag(x1, y1, x2, y2, opts) {
+    return __go({ Drag: { x1, y1, x2, y2, button: opts?.button, steps: opts?.steps } }, opts);
+  },
+  path(points, opts) {
+    return __go({ Path: { points, button: opts?.button, duration_ms: opts?.duration_ms } }, opts);
+  },
+  move(x, y) {
+    return __go({ Move: { x, y } });
+  },
+  scroll(x, y, dx, dy) {
+    return __go({ Scroll: { x, y, dx, dy } });
+  },
+  type(text, opts) {
+    return __go({ Type: { text, redact: opts?.redact } }, opts);
+  },
+  key(key, mods) {
+    return __go({ Key: { key, mods } });
+  },
+  act(events, guard) {
+    return JSON.parse(__act(JSON.stringify(events), JSON.stringify(guard ?? "None"), false));
+  },
+  settle(opts) {
+    return JSON.parse(__settle(JSON.stringify(opts ?? {})));
+  },
+  pixel(x, y) {
+    return JSON.parse(__pixel(x, y));
+  },
+  targets() {
+    return JSON.parse(__targets());
+  },
+  use(id) {
+    return JSON.parse(__use(typeof id === "string" ? id : id.value ?? id.id.value));
+  },
+});
+const d1 = Object.freeze({
+  box(instructions, opts) {
+    return __d1({ kind: "box", instructions }, opts, true).box;
+  },
+  find(instructions, opts) {
+    const seen = __d1({ kind: "box", instructions }, opts);
+    return seen.doubt === null ? seen.box : null;
+  },
+  boxes(instructions, max, opts) {
+    return __d1({ kind: "boxes", instructions, max }, opts).boxes;
+  },
+  yes(instructions, opts) {
+    return __d1({ kind: "noul", instructions }, opts).yes;
+  },
+  p(instructions, opts) {
+    return __d1({ kind: "noul", instructions }, opts).p;
+  },
+  pick(instructions, options, opts) {
+    const named = options.map((o) => (typeof o === "string" ? { name: o, description: o } : o));
+    return __d1({ kind: "choice", instructions, options: named }, opts).choice;
+  },
+  text(instructions, opts) {
+    return __d1({ kind: "text", instructions }, opts).text;
+  },
+  ask(questions, opts) {
+    return JSON.parse(__ask(JSON.stringify(questions), JSON.stringify(opts ?? {}), false));
+  },
+});
+const args = JSON.parse(__args_json);
+const __value = JSON.stringify(__script());
+__value === undefined ? "null" : __value;
+"#
+
+/// The declarations of what a script can use.
+priv const SCRIPT_TYPES: str = r#"// What a skybleed script can use. A script is plain TypeScript without imports: its top-level return is the result, and
+// every call is synchronous. All coordinates are pixels of the target's frame.
+
+interface Pt { x: number; y: number }
+interface Rect { x: number; y: number; width: number; height: number }
+
+/** Where something is: its corners (x, y) and (x2, y2), its middle (cx, cy) and its size. found and conf are 0 to 1. */
+interface Box { x: number; y: number; x2: number; y2: number; cx: number; cy: number; w: number; h: number; found: number; conf: number }
+
+/** Each channel is 0 to 255, and hex is such as #1e90ff. */
+interface Pixel { r: number; g: number; b: number; a: number; hex: string }
+
+interface FrameToken { opaque: string }
+interface TargetId { value: string }
+interface TargetInfo { id: TargetId; app_id: string; title: string; width: number; height: number; focused: boolean }
+interface DesktopCaps {
+  freshness: "Atomic" | "Checked";
+  capture: "WindowBuffer" | "OutputCrop";
+  damage: "CompositorSeq" | "FrameDamage" | "Polling";
+  seat: "PerTarget" | "SharedPhysical";
+  popups: "Composited" | { Margin: { px: number } };
+  max_concurrent_targets: number;
+}
+
+type Button = "left" | "right" | "middle";
+
+/** One input. A Path is one stroke with the button held: 16 ms a move, or duration_ms for all of them. */
+type DesktopEvent =
+  | { Click: { x: number; y: number; button?: Button; clicks?: number } }
+  | { Drag: { x1: number; y1: number; x2: number; y2: number; button?: Button; steps?: number } }
+  | { Path: { points: Pt[]; button?: Button; duration_ms?: number } }
+  | { Move: { x: number; y: number } }
+  | { Scroll: { x: number; y: number; dx: number; dy: number } }
+  | { Type: { text: string; redact?: boolean } }
+  | { Key: { key: string; mods?: string[] } };
+
+/** What must not have changed since the last frame that the script looked at or settled on. "None" is the default. */
+type InputGuard = "None" | "WholeTarget" | { Region: { rects: Rect[]; ignore?: Rect[] } };
+type FreshnessProof = "Atomic" | "Unchecked" | { Checked: { gap_us: number } };
+type InputOutcome =
+  | { Applied: { applied: number; proof: FreshnessProof; now: FrameToken } }
+  | { Stale: { applied: number; changed: Rect[]; now: FrameToken } }
+  | { TargetLost: { applied: number; why: string } }
+  | { Locked: { applied: number; reason: string } };
+
+interface Settled { quiet: boolean; token: FrameToken; changed_rects: Rect[]; damage_overflow: boolean; ignored_updates: number }
+
+interface Guarded { guard?: InputGuard }
+
+/** Everything but act throws unless all of the input was applied. Input does not wait for its effect: settle does. */
+declare const desktop: {
+  click(x: number, y: number, opts?: Guarded & { button?: Button; clicks?: number }): InputOutcome;
+  doubleClick(x: number, y: number, opts?: Guarded & { button?: Button }): InputOutcome;
+  drag(x1: number, y1: number, x2: number, y2: number, opts?: Guarded & { button?: Button; steps?: number }): InputOutcome;
+  path(points: Pt[], opts?: Guarded & { button?: Button; duration_ms?: number }): InputOutcome;
+  move(x: number, y: number): InputOutcome;
+  /** Positive dy is down. A notch of a wheel is 15. */
+  scroll(x: number, y: number, dx: number, dy: number): InputOutcome;
+  /** Types into what has the focus. */
+  type(text: string, opts?: Guarded & { redact?: boolean }): InputOutcome;
+  /** Such as key("Return") or key("s", ["Ctrl"]). */
+  key(key: string, mods?: string[]): InputOutcome;
+  /** Applies all events in one go, and returns also what kept them from it. */
+  act(events: DesktopEvent[], guard?: InputGuard): InputOutcome;
+  /** Waits until the target stands still. */
+  settle(opts?: { quiet_ms?: number; timeout_ms?: number; ignore?: Rect[] }): Settled;
+  pixel(x: number, y: number): Pixel;
+  targets(): { caps: DesktopCaps; targets: TargetInfo[] };
+  /** Goes on with another target, such as "win:2". */
+  use(id: string | TargetId | TargetInfo): { target: string; width: number; height: number };
+};
+
+interface AskOpts {
+  model?: "local" | "small" | "ultra";
+  /** What the model should know about the frame. */
+  state?: string;
+  /** Shows the frame from before the last input as Image 1 and the one now as Image 2. Not for box and boxes. */
+  two_images?: boolean;
+}
+interface Choice { name: string; description: string }
+type Question = { name: string; instructions: string } & (
+  | { kind: "box" | "text" }
+  | { kind: "boxes"; max?: number }
+  | { kind: "noul"; true_criteria?: string; false_criteria?: string }
+  | { kind: "choice"; options: Choice[] }
+);
+type Answer =
+  /** doubt tells why the box is not good enough to act on, or is null. */
+  | { type: "box"; box: Box | null; found: number; conf: number; doubt: string | null }
+  | { type: "boxes"; boxes: Box[]; count: number; at_least: boolean }
+  | { type: "noul"; p: number; yes: boolean }
+  | { type: "choice"; choice: string; conf: number; probs: Record<string, number> }
+  | { type: "text"; text: string | null; found: number };
+
+/** The decision model. Calls between two inputs look at the same frame. */
+declare const d1: {
+  /** Throws when it is not there, or not surely. */
+  box(instructions: string, opts?: AskOpts): Box;
+  /** Null when it is not there, or not surely. */
+  find(instructions: string, opts?: AskOpts): Box | null;
+  boxes(instructions: string, max?: number, opts?: AskOpts): Box[];
+  yes(instructions: string, opts?: AskOpts): boolean;
+  /** The probability of yes. */
+  p(instructions: string, opts?: AskOpts): number;
+  /** The name of the option that fits best. */
+  pick(instructions: string, options: (string | Choice)[], opts?: AskOpts): string;
+  text(instructions: string, opts?: AskOpts): string | null;
+  /** Answers all questions in one decision, by their names. */
+  ask(questions: Question[], opts?: AskOpts): Record<string, Answer>;
+};
+
+/** What the caller passed, or {}. */
+declare const args: any;
+"#
+
+/// A frame, and that encoded once it was needed.
+priv struct Look {
+    frame: DesktopFrame
+    png: Option<ImageBlob> = .None
+}
+
+/// What a script used and saw so far.
+priv struct ScriptRun {
+    req: DesktopEvalRequest
+    target: Option<TargetId>
+    /// The latest frame of the target.
+    look: Option<Look> = .None
+    /// Whether nothing was done since `look`.
+    current: bool = false
+    /// The latest frame from before the last input.
+    before: Option<Look> = .None
+    /// What guarded input goes by: the state of the target that the script saw last.
+    basis: Option<FrameToken> = .None
+    /// The latest token, also of a state that only input told.
+    latest: Option<FrameToken> = .None
+    host_calls: u32 = 0
+    events_applied: u64 = 0
+    decider_calls: u32 = 0
+    tokens: u64 = 0
+    cost_usd: f64 = 0.0
+}
+
+/// How a script ended, and as what that stops a run which it is a step of.
+priv struct ScriptOutcome {
+    result: DesktopEvalResult
+    status: RunStopStatus
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScriptSettle {
+    quiet_ms: Option<u64> = .None
+    timeout_ms: Option<u64> = .None
+    ignore: Vec<Rect> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScriptAsk {
+    model: Option<str> = .None
+    state: Option<str> = .None
+    two_images: bool = false
+}
+
+/// A box in pixels of the frame.
+@derive(std.Json)
+priv struct ScriptBox {
+    x: f64
+    y: f64
+    x2: f64
+    y2: f64
+    cx: f64
+    cy: f64
+    w: f64
+    h: f64
+    found: f64
+    conf: f64
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase")
+priv enum ScriptAnswer {
+    Noul { p: f64, yes: bool }
+    Choice { choice: str, conf: f64, probs: Map<str, f64> }
+    Box { @std.Json(rename: "box") rect: Option<ScriptBox>, found: f64, conf: f64, doubt: Option<str> }
+    Boxes { boxes: Vec<ScriptBox>, count: u32, at_least: bool }
+    Text { text: Option<str>, found: f64 }
+}
+
+@derive(std.Json)
+priv struct ScriptTarget {
+    target: str
+    width: u32
+    height: u32
+}
+
+@derive(std.Json)
+priv struct ScriptPixel {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+    hex: str
+}
+
+/// The TypeScript declarations of `desktop`, `d1` and `args`.
+pub fn skybleed_dts() -> str {
+    SCRIPT_TYPES.clone()
+}
+
+/// Runs the script `req.code`, and returns the JSON of what it returns. A script that fails is a result that is not `ok` and
+/// tells why, with what it had done by then. Without `req.target` it acts on the target that has the focus, unless it picks
+/// one itself.
+///
+/// The decision model is asked for nothing but `d1` calls.
+pub fn desktop_eval(req: DesktopEvalRequest) -> DesktopEvalResult
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { ReflexError }
+{
+    if (try std.json.Value.parse(req.args_json)) is .Err(bad) {
+        fail .InvalidInput { detail: "the args of the script are no JSON: ${bad.format()}" }
+    }
+    let wall_ns = std.num.max(std.sys.Clock.wall().ns, 0)
+    run_script("eval-$wall_ns", req, .None)?.result.clone()
+}
+
+/// [[desktop_eval]] as a part of the run `run_id`, on a target that shows `seen` now if that is known.
+priv fn run_script(run_id: str, req: DesktopEvalRequest, seen: Option<DesktopFrame>) -> ScriptOutcome
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { ReflexError }
+{
+    if req.code.trim().is_empty() {
+        fail .InvalidInput { detail: "the script is empty" }
+    }
+    if req.code.len() > req.limits.max_source_bytes {
+        fail .InvalidInput { detail: "the script has ${req.code.len()} bytes, more than ${req.limits.max_source_bytes}" }
+    }
+    let started_ms = monotonic_ms()
+    note_script(req, .ScriptStarted {
+        run_id: run_id.clone(), name: req.name.clone(), target_id: if req.target is .Some(t) { t.value.clone() } else { "" },
+        code_bytes: req.code.len(), timestamp_ms: wall_ms(),
+    })?
+    let start = ScriptRun { req: req.clone(), target: req.target.clone() }
+    if seen is .Some(frame) { start.show(frame.clone()) }
+    let held = std.sync.Shared.new_mutex(move start)
+    let outcome = provide { ScriptHost(held), ps.InternalSecrets } {
+        ps.run_pure(script_spec(req), ps.Script { name: req.name.clone(), code: "$SCRIPT_START${req.code}$SCRIPT_END" })
+    }
+    let ended = held.with_mutex(|mut s: ScriptRun| -> ScriptOutcome { s.outcome(run_id, outcome) })
+    std.sync.Shared.release_mutex(move held)
+    ended.result.elapsed_ms = monotonic_ms().saturating_sub(started_ms)
+    note_script(req, .ScriptEnded {
+        run_id: run_id.clone(), name: req.name.clone(), ok: ended.result.ok, host_calls: ended.result.host_calls,
+        decider_calls: ended.result.decider_calls, cost_usd: ended.result.total_cost_usd, elapsed_ms: ended.result.elapsed_ms,
+        error: ended.result.error.clone(), timestamp_ms: wall_ms(),
+    })?
+    ended
+}
+
+/// What the script that ended with `ended` hands back, but for the time it took.
+priv fn ScriptRun.outcome(mut s: ScriptRun, run_id: str, ended: ps.Outcome) -> ScriptOutcome needs { Desktop } {
+    let status = RunStopStatus.Done
+    let value_json = "null"
+    let error: Option<str> = .None
+    match ended.result {
+        .Done { value } => value_json = value.text() ?? "null"
+        .Failed { error: e } => {
+            status = stop_status(e.kind)
+            error = .Some(e.message.clone())
+        }
+    }
+    let ok = error is .None
+    let png = s.last_frame(ok)
+    ScriptOutcome {
+        result: DesktopEvalResult {
+            run_id: run_id.clone(),
+            ok,
+            value_json,
+            logs: ended.logs.clone(),
+            error,
+            host_calls: s.host_calls,
+            events_applied: s.events_applied,
+            decider_calls: s.decider_calls,
+            total_tokens: s.tokens,
+            total_cost_usd: s.cost_usd,
+            last_token: s.latest.clone(),
+            last_frame_png_base64: png,
+        },
+        status,
+    }
+}
+
+priv fn note_script(req: DesktopEvalRequest, event: JournalEvent) needs { std.sys.Fs } fails { ReflexError } {
+    if req.journal_path is .Some(path) {
+        let _ = append_journal(path, event) catch { e => fail .Journal { err: e } }
+    }
+}
+
+/// The limits and the globals of the VM.
+priv fn script_spec(req: DesktopEvalRequest) -> ps.RunSpec {
+    let globals: Vec<ps.Global> = [.Value { name: "__args_json", value: ps.str(req.args_json) }]
+    for name in ["__act", "__settle", "__ask", "__targets", "__use", "__pixel"] { globals.push(.HostFn { name: name.clone() }) }
+    ps.RunSpec {
+        globals,
+        typescript: true,
+        limits: ps.Limits {
+            timeout_ms: .Some(req.limits.timeout_ms),
+            max_steps: .Some(req.limits.max_steps),
+            max_source_bytes: .Some(req.code.len() + SCRIPT_START.len() + SCRIPT_END.len()),
+            slice_ms: .None,
+            max_array_length: .Some(SCRIPT_ARRAY),
+            max_value_depth: .Some(SCRIPT_DEPTH),
+        },
+        ..ps.run_spec_default()
+    }
+}
+
+/// As what a script that failed with an error of the kind `kind` stops a run.
+priv fn stop_status(kind: str) -> RunStopStatus {
+    match kind {
+        "TargetLost" => .TargetLost
+        "TargetNotFound" => .TargetNotFound
+        "LowConfidence" => .LowConfidence
+        "Locked" => .Locked
+        "StaleExhausted" => .StaleExhausted
+        "BudgetExhausted" | "StepExceeded" | "TimeoutExceeded" => .BudgetExhausted
+        _ => .NoEffect
+    }
+}
+
+/// The name of `status` among the kinds that [[stop_status]] knows.
+priv fn status_kind(status: RunStopStatus) -> str {
+    std.json.encode(status).replace("\"", "")
+}
+
+/// The host functions of the script whose state is `held`.
+priv layer ScriptHost(held: std.sync.Shared<std.sync.Mutex<ScriptRun>>): ps.Host needs { Desktop, Decider } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        held.with_mutex(|mut s: ScriptRun| -> ps.Return {
+            match (try s.serve(name, args)) {
+                .Ok(json) => .Value { value: ps.str(json) }
+                .Err(failure) => .Fail { failure: failure.clone() }
+            }
+        })
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved { .Missing { failure: ps.failure("NotFound", "there is no namespace '$ns'") } }
+    fn module(name: str) -> ps.ModuleSource { .Missing { failure: ps.failure("ModuleNotFound", "a script has no modules, so no '$name'") } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+/// Answers the host function `name` in JSON.
+priv fn ScriptRun.serve(mut s: ScriptRun, name: str, args: Vec<ps.Value>) -> str needs { Desktop, Decider } fails { ps.Failure } {
+    if s.host_calls >= s.req.limits.max_host_calls {
+        fail ps.failure("BudgetExhausted", "all ${s.req.limits.max_host_calls} calls of desktop and d1 are used")
+    }
+    s.host_calls += 1
+    match name {
+        "__act" => s.act(json_arg(args, 0, "the events")?, json_arg(args, 1, "the guard")?, flag_arg(args, 2))?
+        "__settle" => s.settle(json_arg(args, 0, "the options of settle")?)?
+        "__ask" => s.ask(json_arg(args, 0, "the questions")?, json_arg(args, 1, "the options of d1")?, flag_arg(args, 2))?
+        "__targets" => std.json.encode(desktop_targets() catch { e => fail script_failure(e) })
+        "__use" => s.switch_to(text_arg(args, 0)?)?
+        "__pixel" => s.pixel(number_arg(args, 0)?, number_arg(args, 1)?)?
+        _ => fail ps.failure("NotFound", "there is no function '$name'")
+    }
+}
+
+priv fn text_arg(args: Vec<ps.Value>, i: u64) -> str fails { ps.Failure } {
+    if i < args.len() && args[i].text() is .Some(text) {
+        return text.clone()
+    }
+    fail ps.failure("InvalidInput", "argument ${i + 1} is no text")
+}
+
+priv fn number_arg(args: Vec<ps.Value>, i: u64) -> f64 fails { ps.Failure } {
+    if i < args.len() && args[i] is .Number { value } && value.is_finite() {
+        return value
+    }
+    fail ps.failure("InvalidInput", "argument ${i + 1} is no number")
+}
+
+priv fn flag_arg(args: Vec<ps.Value>, i: u64) -> bool {
+    i < args.len() && args[i] is .Bool { value: true }
+}
+
+priv fn json_arg<T: std.Json>(args: Vec<ps.Value>, i: u64, what: str) -> T fails { ps.Failure } {
+    let text = text_arg(args, i)?
+    std.json.decode<T>(text) catch { bad => fail ps.failure("InvalidInput", "$what: ${bad.format()}") }
+}
+
+/// `e` as the script can catch it.
+priv fn script_failure(e: ReflexError) -> ps.Failure {
+    let kind = match e {
+        .Desktop { err: .NotFound { .. } } => "TargetLost"
+        .Desktop { .. } => "DesktopError"
+        .Decider { .. } => "DeciderError"
+        _ => "InvalidInput"
+    }
+    ps.failure(kind, error_text(e))
+}
+
+/// The target to act on, which is the one with the focus until the script picks one.
+priv fn ScriptRun.active(mut s: ScriptRun) -> TargetId needs { Desktop } fails { ps.Failure } {
+    let target = pick_target(s.target) catch { e => fail script_failure(e) }
+    s.target = .Some(target.clone())
+    target
+}
+
+/// Makes `look` show the target as it is, unless it does.
+priv fn ScriptRun.see(mut s: ScriptRun) needs { Desktop } fails { ps.Failure } {
+    if s.current {
+        return
+    }
+    let target = s.active()?
+    let frame = capture_frame(target, s.req.include_popups) catch { e => fail script_failure(e) }
+    s.show(move frame)
+}
+
+priv fn ScriptRun.show(mut s: ScriptRun, move frame: DesktopFrame) {
+    s.basis = .Some(frame.token.clone())
+    s.latest = .Some(frame.token.clone())
+    s.look = .Some(Look { frame })
+    s.current = true
+}
+
+/// Applies `events`. When `all` of them must be, anything else fails.
+priv fn ScriptRun.act(mut s: ScriptRun, events: Vec<DesktopEvent>, guard: InputGuard, all: bool) -> str needs { Desktop } fails { ps.Failure } {
+    if s.basis is .None {
+        s.see()?
+    }
+    let target = s.active()?
+    let .Some(basis) = s.basis.clone() else { fail ps.failure("DesktopError", "there is no frame to act on") }
+    let outcome = Desktop.act(target, basis, events, guard) catch { e => fail script_failure(.Desktop { err: e }) }
+    let applied = applied_of(outcome)
+    s.events_applied += applied
+    s.current = false
+    if applied > 0 && s.look is .Some(_) {
+        s.before = std.mem.replace(mut s.look, .None)
+    }
+    if outcome is .Applied { now, .. } | .Stale { now, .. } {
+        s.latest = .Some(now.clone())
+    }
+    if all {
+        let total = events.len()
+        match outcome {
+            .Applied { .. } => ()
+            .Stale { .. } => fail ps.failure("StaleExhausted", "the target changed after $applied of $total events")
+            .TargetLost { why, .. } => fail ps.failure("TargetLost", why)
+            .Locked { reason, .. } => fail ps.failure("Locked", reason)
+        }
+    }
+    std.json.encode(outcome)
+}
+
+/// Waits until the target stands still.
+priv fn ScriptRun.settle(mut s: ScriptRun, opts: ScriptSettle) -> str needs { Desktop } fails { ps.Failure } {
+    if s.latest is .None {
+        s.see()?
+    }
+    let target = s.active()?
+    let .Some(since) = s.latest.clone() else { fail ps.failure("DesktopError", "there is no frame to settle since") }
+    let (quiet_ms, timeout_ms) = (opts.quiet_ms ?? s.req.quiet_ms, opts.timeout_ms ?? s.req.idle_timeout_ms)
+    let settled = Desktop.settle(target, since, quiet_ms, timeout_ms, opts.ignore) catch { e => fail script_failure(.Desktop { err: e }) }
+    s.current = false
+    s.basis = .Some(settled.token.clone())
+    s.latest = .Some(settled.token.clone())
+    std.json.encode(settled)
+}
+
+/// Goes on with the target `name`, once it is seen.
+priv fn ScriptRun.switch_to(mut s: ScriptRun, name: str) -> str needs { Desktop } fails { ps.Failure } {
+    let target = TargetId { value: name.clone() }
+    let frame = capture_frame(target, s.req.include_popups) catch { e => fail script_failure(e) }
+    let told = ScriptTarget { target: name.clone(), width: frame.width, height: frame.height }
+    s.target = .Some(move target)
+    s.before = .None
+    s.show(move frame)
+    std.json.encode(told)
+}
+
+/// The pixel that the point is in.
+priv fn ScriptRun.pixel(mut s: ScriptRun, x: f64, y: f64) -> str needs { Desktop } fails { ps.Failure } {
+    s.see()?
+    let .Some(look) = s.look else { fail ps.failure("DesktopError", "there is no frame to look at") }
+    let (width, height) = (look.frame.width, look.frame.height)
+    if x < 0.0 || y < 0.0 || x >= width.to_f64() || y >= height.to_f64() {
+        fail ps.failure("InvalidInput", "($x, $y) is no pixel of a frame of ${width}x$height")
+    }
+    let at = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
+    let (r, g, b, a) = (look.frame.rgba[at], look.frame.rgba[at + 1], look.frame.rgba[at + 2], look.frame.rgba[at + 3])
+    std.json.encode(ScriptPixel { r, g, b, a, hex: "#${std.enc.hex_str([r, g, b])}" })
+}
+
+/// Has the model answer `asked` in one decision, and the stronger one look again for a box that the default one is unsure
+/// of. When all boxes must be `sure`, one that is not fails.
+priv fn ScriptRun.ask(mut s: ScriptRun, asked: Vec<McpAsk>, opts: ScriptAsk, sure: bool) -> str needs { Desktop, Decider } fails { ps.Failure } {
+    let questions: Vec<NamedQuestion> = []
+    for q in asked {
+        let question = build_question(q) catch { e => fail script_failure(e) }
+        if opts.two_images && question is .Box { .. } | .Boxes { .. } {
+            fail ps.failure("InvalidInput", "question '${q.name}': a box is found in one image, so leave out two_images")
+        }
+        questions.push(NamedQuestion { name: q.name.clone(), question })
+    }
+    let model = s.req.default_model
+    if opts.model is .Some(named) {
+        model = parse_model(named) catch { e => fail script_failure(e) }
+    }
+    s.see()?
+    let images: Vec<ImageBlob> = []
+    if opts.two_images {
+        let .Some(before) = encoded_look(mut s.before)? else {
+            fail ps.failure("InvalidInput", "two_images needs input to compare the frames around")
+        }
+        images.push(before.clone())
+    }
+    if encoded_look(mut s.look)? is .Some(now) { images.push(now.clone()) }
+    let .Some(look) = s.look else { fail ps.failure("DesktopError", "there is no frame to look at") }
+    let (width, height) = (look.frame.width, look.frame.height)
+    let usual = if opts.two_images {
+        "Image 1 is the window BEFORE the last input. Image 2 is the window AFTER."
+    } else {
+        "A ${width}x$height application window."
+    }
+    let request = DecideRequest { model, state: opts.state.clone() ?? usual, images, questions }
+    let answers = s.decide(request)?
+
+    if opts.model is .None && s.req.escalate_model is .Some(stronger) && stronger != model {
+        let limits = s.req.thresholds
+        let doubtful = [q.clone() for q in request.questions if worth_escalating(q, answers, limits)]
+        if !doubtful.is_empty() && s.decider_calls < s.req.limits.max_decider_calls {
+            for better in s.decide(DecideRequest { model: stronger, questions: doubtful, ..request.clone() })? {
+                for given in mut answers {
+                    if given.name == better.name { given.answer = better.answer.clone() }
+                }
+            }
+        }
+    }
+    let told: Map<str, ScriptAnswer> = Map.new()
+    for i in 0..answers.len() {
+        let (name, question) = (answers[i].name.clone(), request.questions[i].question.clone())
+        if sure && unsure(question, answers[i].answer, s.req.thresholds) is .Some(halt) {
+            fail ps.failure(status_kind(halt.status), halt.reason)
+        }
+        told.insert(name, script_answer(question, answers[i].answer, width.to_f64(), height.to_f64(), s.req.thresholds))
+    }
+    std.json.encode(told)
+}
+
+/// The only place that asks the model anything.
+priv fn ScriptRun.decide(mut s: ScriptRun, request: DecideRequest) -> Vec<NamedAnswer> needs { Decider } fails { ps.Failure } {
+    if s.decider_calls >= s.req.limits.max_decider_calls {
+        fail ps.failure("BudgetExhausted", "all ${s.req.limits.max_decider_calls} decider calls are used")
+    }
+    s.decider_calls += 1
+    let reply = Decider.decide(request) catch { e => fail script_failure(.Decider { err: e }) }
+    s.tokens += reply.input_tokens
+    s.cost_usd += reply.cost_usd
+    [NamedAnswer { name: q.name.clone(), answer: answer_to(reply, q.name)? } for q in request.questions]
+}
+
+priv fn answer_to(reply: DecideResponse, name: str) -> Answer fails { ps.Failure } {
+    find_answer(reply, name) catch { e => fail script_failure(e) }
+}
+
+/// The frame of `look` encoded, which is done only once.
+priv fn encoded_look(mut look: Option<Look>) -> Option<ImageBlob> fails { ps.Failure } {
+    let taken = std.mem.replace(mut look, .None)
+    let .Some(seen) = move taken else { return .None }
+    let png = match seen.png {
+        .Some(known) => known.clone()
+        .None => png_of(seen.frame) catch { e => fail script_failure(e) }
+    }
+    look = .Some(Look { png: .Some(png.clone()), ..seen })
+    .Some(png)
+}
+
+/// Why the box in `answer` is not good enough to act on, if it is one and is not.
+priv fn unsure(question: Question, answer: Answer, limits: ReflexThresholds) -> Option<Halt> {
+    match (question, answer) {
+        (.Box { instructions }, .Box { rect, found, confidence }) => {
+            doubt(JournalBox { label: instructions.clone(), rect, found, confidence }, limits)
+        }
+        _ => .None
+    }
+}
+
+/// Whether `asked` is for a box that is there, but which a stronger model should place.
+priv fn worth_escalating(asked: NamedQuestion, answers: Vec<NamedAnswer>, limits: ReflexThresholds) -> bool {
+    answers.any(|given| {
+        given.name == asked.name && unsure(asked.question, given.answer, limits) is .Some(Halt { status: .LowConfidence, .. })
+            && given.answer is .Box { confidence, .. } && confidence >= std.num.min(limits.escalate_from, limits.box_conf_min)
+    })
+}
+
+/// `answer` as a script gets it, with boxes in pixels of a frame of `width` by `height`.
+priv fn script_answer(question: Question, answer: Answer, width: f64, height: f64, limits: ReflexThresholds) -> ScriptAnswer {
+    match answer {
+        .Noul { prob } => .Noul { p: prob, yes: prob >= limits.postcond_min }
+        .Choice { choice, confidence, probs } => {
+            let by_name: Map<str, f64> = Map.new()
+            for p in probs { by_name.insert(p.name.clone(), p.prob) }
+            .Choice { choice: choice.clone(), conf: confidence, probs: by_name }
+        }
+        .Box { rect, found, confidence } => {
+            let doubted: Option<str> = if unsure(question, answer, limits) is .Some(halt) { .Some(halt.reason.clone()) } else { .None }
+            let placed: Option<ScriptBox> = if rect is .Some(r) { .Some(pixel_box(r, found, confidence, width, height)) } else { .None }
+            .Box { rect: placed, found, conf: confidence, doubt: doubted }
+        }
+        .Boxes { boxes, count, at_least } => {
+            .Boxes { boxes: [pixel_box(b.rect, b.found, b.confidence, width, height) for b in boxes], count, at_least }
+        }
+        .Text { text, found } => .Text { text: text.clone(), found }
+    }
+}
+
+priv fn pixel_box(b: NormBox, found: f64, conf: f64, width: f64, height: f64) -> ScriptBox {
+    ScriptBox {
+        x: b.left * width, y: b.top * height, x2: b.right * width, y2: b.bottom * height,
+        cx: (b.left + b.right) * 0.5 * width, cy: (b.top + b.bottom) * 0.5 * height,
+        w: (b.right - b.left) * width, h: (b.bottom - b.top) * height, found, conf,
+    }
+}
+
+/// The target as it is now, encoded, when the caller wants it after a script that was `ok` or not. A target that cannot be
+/// seen any more is no reason to lose the result.
+priv fn ScriptRun.last_frame(mut s: ScriptRun, ok: bool) -> Option<str> needs { Desktop } {
+    if s.req.return_frame is .Never || (s.req.return_frame is .OnStop && ok) || s.target is .None {
+        return .None
+    }
+    if (try s.see()) is .Ok(_) && (try encoded_look(mut s.look)) is .Ok(.Some(png)) {
+        return .Some(std.enc.base64_str(png.bytes, .Standard))
+    }
+    .None
+}

@@ -1,0 +1,62 @@
+/// Public contracts for embedded pure-Blood PsychoScript execution (Mode A1 `desktop_eval` /
+/// `skybleed eval`, Mode A2 pinned script steps in `desktop_run`, and `skybleed types`).
+///
+/// Zero-`d1` invariant: scripts that only call `desktop.*` never initialize or invoke `Decider`
+/// and succeed with no `LIQUID_API_KEY` and no local sidecar.
+namespace skybleed
+
+/// Execution limits enforced by the in-process PsychoScript VM (`ps.Limits`).
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct ScriptLimits {
+    /// Maximum VM bytecode steps (halts `while (true) {}` deterministically).
+    pub max_steps: u64 = 500_000
+    /// Wall-clock timeout in milliseconds.
+    pub timeout_ms: u64 = 30_000
+    /// Maximum host calls (`desktop.*` + `d1.*`) per script invocation.
+    pub max_host_calls: u32 = 128
+    /// Maximum `d1.*` decider calls per script invocation.
+    pub max_decider_calls: u32 = 24
+    /// Maximum source bytes accepted.
+    pub max_source_bytes: u64 = 262_144
+}
+
+/// Request for Mode A1 `desktop_eval` / `skybleed eval`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopEvalRequest {
+    /// Initial active target; optional when the script calls `desktop.targets()` / `desktop.use(id)`.
+    pub target: Option<TargetId> = .None
+    /// Script display name (filename or `"<eval>"`).
+    pub name: str = "<eval>"
+    /// Erasable TypeScript or JavaScript source code.
+    pub code: str
+    /// Optional JSON string parsed into global `args` inside the script (defaults to `"{}"`).
+    pub args_json: str = "{}"
+    pub limits: ScriptLimits = ScriptLimits {}
+    pub thresholds: ReflexThresholds = ReflexThresholds {}
+    pub default_model: ModelTier = .Small
+    pub escalate_model: Option<ModelTier> = .Some(.Ultra)
+    pub quiet_ms: u64 = 200
+    pub idle_timeout_ms: u64 = 2500
+    pub include_popups: bool = true
+    pub return_frame: ReturnFrameMode = .OnStop
+    pub journal_path: Option<str> = .None
+}
+
+/// Structured result returned by Mode A1 `desktop_eval` / `skybleed eval`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DesktopEvalResult {
+    pub run_id: str
+    pub ok: bool
+    /// JSON-encoded return value of the script (`"null"` if undefined or failed).
+    pub value_json: str
+    pub logs: Vec<str> = []
+    pub error: Option<str> = .None
+    pub host_calls: u32 = 0
+    pub events_applied: u64 = 0
+    pub decider_calls: u32 = 0
+    pub total_tokens: u64 = 0
+    pub total_cost_usd: f64 = 0.0
+    pub elapsed_ms: u64 = 0
+    pub last_token: Option<FrameToken> = .None
+    pub last_frame_png_base64: Option<str> = .None
+}

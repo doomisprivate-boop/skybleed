@@ -502,6 +502,13 @@ test "desktop_run: steps that nobody could take are refused before anything happ
         [type_into("A.", "")],
         [press_key("")],
         [ReflexStep { action: .Key { key: "a", mods: [""] } }],
+        [ReflexStep { action: .Path { points: [Pt { x: 1.0, y: 1.0 }] } }],
+        [ReflexStep { action: .Path { points: [Pt { x: 1.0, y: 1.0 }, Pt { x: -1.0, y: 1.0 }] } }],
+        [ReflexStep { action: .Path { points: [Pt { x: 1.0, y: 1.0 }, Pt { x: 2.0, y: 1.0 }] }, ..click_on("A.") }],
+        [ReflexStep { action: .Script {} }],
+        [ReflexStep { action: .Script { code: "1", path: .Some("/a.ts") } }],
+        [ReflexStep { action: .Script { code: "1", args_json: "{" } }],
+        [ReflexStep { action: .Script { code: "1" }, ..click_on("A.") }],
         [press_key("a"), ReflexStep { expect: .Some(" "), ..press_key("a") }],
         [ReflexStep { repeat: .Some(RepeatSpec { until: "" }), ..press_key("a") }],
         [ReflexStep { repeat: .Some(RepeatSpec { until: "x", max: 0 }), ..press_key("a") }],
@@ -537,6 +544,8 @@ test "desktop_run: the journal tells all of it, and reads back" {
             .InputAttempted { step_index, .. } => "input$step_index"
             .SettledObserved { step_index, .. } => "settled$step_index"
             .RunStopped { .. } => "stop"
+            .ScriptStarted { .. } => "script"
+            .ScriptEnded { .. } => "ended"
         } for r in records]
         assert std.text.join(kinds, " ") == "start frame0 decision0 input0 settled0 frame0 decision0 input1 settled1 frame1 stop"
         assert [r.seq for r in records] == [i for i in 1u64..=11]
@@ -545,6 +554,91 @@ test "desktop_run: the journal tells all of it, and reads back" {
         if records[10].event is .RunStopped { run_id, status, stopped_at_step, input_committed, events_applied, .. } {
             assert run_id == result.run_id && status is .Done && stopped_at_step is .None && input_committed is .All && events_applied == 2
         }
+    }
+}
+
+test "desktop_run: a path goes alone and needs no model" {
+    let points: Vec<Pt> = [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.0, y: 4.0 }, Pt { x: 5.0, y: 2.0 }]
+    let stroke = ReflexStep { action: .Path { points: points.clone(), duration_ms: 40 } }
+    let around = InputGuard.Region { rects: [Rect { x: -7, y: -6, width: 16, height: 16 }] }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100, 150])), NoKey } {
+        let seen = ReflexStep { at: .Some(DirectPoint { token: tok("f1"), x: 1.0, y: 2.0 }), ..stroke.clone() }
+        let result = desktop_run(run_of([press_key("a"), stroke, seen]))?
+        assert result.status is .Done && (result.events_applied, result.decider_calls) == (3, 0)
+        assert result.steps[1].summary == "left stroke through 3 points"
+        let drawn: Vec<DesktopEvent> = [.Path { points, duration_ms: 40 }]
+        assert calls_of("act").slice(1, 3) == [act_call("f1", drawn, .None), act_call("f1", drawn, around)]
+    }
+}
+
+test "desktop_run: a script is a step between others, and the journal tells of it" {
+    let script = ReflexStep { step_id: "fill", action: .Script { path: .Some("/fill.ts"), args_json: r#"{"n":3}"# } }
+    let steps: Vec<ReflexStep> = [click_on("A."), script, click_on("B.")]
+    let replies: Vec<Vec<NamedAnswer>> = [[found(0, 0.9)], [boxed("it", 0.9)], [found(2, 0.9)]]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100, 150, 200])), ScriptedModel(replies) } {
+        std.sys.write_text("/fill.ts", "for (let i = 1; i <= args.n; i++) desktop.type(String(i));\nreturn d1.box('C.').cx")?
+        let result = desktop_run(DesktopRunRequest { journal_path: .Some("/j"), ..run_of(steps) })?
+        assert result.status is .Done && result.input_committed is .All
+        assert (result.completed_steps, result.events_applied, result.decider_calls) == (3, 5, 3)
+        assert (result.total_tokens, result.total_cost_usd) == (3000, 1.5)
+        assert [(s.step_id.clone(), s.events_applied) for s in result.steps] == [("", 1), ("fill", 3), ("", 1)]
+        assert result.steps[1].summary == "run the script /fill.ts"
+        // The frame that the next click goes by is one from after the script.
+        assert calls_of("act").len() == 5 && calls_of("act")[4].contains("@f3 ")
+        let told = [r.event.clone() for r in read_journal("/j")?]
+        assert told.any(|e| e is .ScriptStarted { name: "/fill.ts", target_id: "editor", .. })
+        for e in told {
+            if e is .ScriptEnded { run_id, ok, host_calls, decider_calls, .. } {
+                assert run_id == result.run_id && ok && (host_calls, decider_calls) == (4, 1)
+            }
+        }
+    }
+    // Direct points and scripts without d1 take no model at all.
+    let click = ReflexStep { action: .Click {}, at: now_at(3.0, 4.0) }
+    let quiet = ReflexStep { action: .Script { code: "desktop.pixel(0, 0)" } }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100])), NoKey } {
+        let result = desktop_run(run_of([click.clone(), quiet, click]))?
+        assert result.status is .Done && (result.completed_steps, result.events_applied, result.decider_calls) == (3, 2, 0)
+    }
+}
+
+test "desktop_run: a script that fails ends the run as what it failed of" {
+    let cases: Vec<(str, RunStopStatus, u64)> = [
+        ("desktop.key('b'); throw new Error('boom')", .NoEffect, 1),
+        ("while (true) {}", .BudgetExhausted, 0),
+        ("d1.box('A.')", .LowConfidence, 0),
+        ("desktop.use('nobody')", .TargetLost, 0),
+    ]
+    for (code, status, events) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50])), ScriptedModel([[boxed("it", 0.3)]]) } {
+            let result = desktop_run(run_of([ReflexStep { action: .Script { code: code.clone() } }, press_key("a")]))?
+            assert result.status == status && result.stopped_at == .Some(0) && result.completed_steps == 0 && result.events_applied == events
+            assert result.reason.starts_with("the script failed: ") && result.last_frame_png_base64 is .Some(_)
+            assert (result.input_committed is .Partial) == (events > 0)
+        }
+    }
+    let gone = ReflexStep { action: .Script { path: .Some("/none.ts") } }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), NoKey } {
+        assert (try desktop_run(run_of([gone]))) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "desktop_run: what a script is to achieve is verified, and its decisions count for the budget" {
+    let script = ReflexStep { action: .Script { code: "desktop.key('b')" }, expect: .Some("Is it open?") }
+    for (prob, status) in [(0.9f64, RunStopStatus.Done), (0.1, .NoEffect)] {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50])), ScriptedModel([[noul("postcond", prob)]]) } {
+            assert desktop_run(run_of([script.clone()]))?.status == status && ModelSpy.asked()[0].images.len() == 2
+        }
+    }
+    let again = ReflexStep { expect: .None, repeat: .Some(RepeatSpec { until: "x", max: 3 }), ..script.clone() }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 90])), ScriptedModel([[noul("until", 0.1)], [noul("until", 0.9)]]) } {
+        let result = desktop_run(run_of([again]))?
+        assert result.status is .Done && result.events_applied == 2
+    }
+    let greedy = ReflexStep { action: .Script { code: "d1.p('a'); d1.p('b')" }, ..script.clone() }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50])), ScriptedModel([[noul("it", 0.9)]]) } {
+        let result = desktop_run(DesktopRunRequest { budget: ReflexBudget { max_decider_calls: 2 }, ..run_of([greedy]) })?
+        assert result.status is .BudgetExhausted && result.decider_calls == 1
     }
 }
 

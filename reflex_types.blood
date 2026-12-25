@@ -10,10 +10,14 @@ pub enum Action {
     Click { button: str = "left", clicks: u32 = 1 }
     DoubleClick { button: str = "left" }
     Drag { to_referent: str = "", to_x: Option<f64> = .None, to_y: Option<f64> = .None, button: str = "left", steps: u32 = 8 }
+    /// Continuous paced pointer stroke through `points` (in frame pixels).
+    Path { points: Vec<Pt>, button: str = "left", duration_ms: u32 = 0 }
     Move
     Scroll { dx: f64 = 0.0, dy: f64 = 0.0 }
     Type { text: str, redact: bool = false }
     Key { key: str, mods: Vec<str> = [] }
+    /// Mode A2: pinned PsychoScript step inside a `desktop_run` burst.
+    Script { name: str = "<step>", code: str = "", path: Option<str> = .None, args_json: str = "{}" }
 }
 
 /// Raw frame-pixel escape hatch targeting an exact coordinate on a previously captured frame token.

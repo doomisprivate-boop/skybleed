@@ -186,6 +186,18 @@ test "desktop niri: a whole target must stand still, and nothing is checked with
     }
 }
 
+test "desktop niri: a path is sent as one event, and one without a second point is refused" {
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri } {
+        let basis = Desktop.capture(dp4(), true)?.token
+        NiriSpy.take_niri_calls()
+        let stroke: Vec<DesktopEvent> = [.Path { points: [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.0, y: 4.0 }, Pt { x: 5.0, y: 2.0 }] }]
+        assert Desktop.act(dp4(), basis, stroke, .None)? == .Applied { applied: 1, proof: .Unchecked, now: basis.clone() }
+        assert NiriSpy.take_niri_calls() == [sent(stroke)]
+        assert (try Desktop.act(dp4(), basis, [.Path { points: [Pt { x: 1.0, y: 2.0 }] }], .None)) is .Err(.Protocol { .. })
+        assert NiriSpy.take_niri_calls().is_empty()
+    }
+}
+
 test "desktop niri: a frame that is no longer known proves nothing" {
     provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri } {
         let first = Desktop.capture(chrome(), true)?.token

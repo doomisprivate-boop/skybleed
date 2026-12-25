@@ -102,11 +102,26 @@ test "niri client: chords hold their modifiers, and take the names people use" {
 test "niri client: a drag has a moment before each move and before its end" {
     let parts = device_moves([.Move { x: 0.0, y: 0.0 }, .Drag { x1: 10.0, y1: 20.0, x2: 30.0, y2: 0.0, steps: 2 }, .Move { x: 1.0, y: 1.0 }])?
     assert parts == [
-        [.Point { x: 0.0, y: 0.0 }, .Point { x: 10.0, y: 20.0 }, .Button { code: 272, pressed: true }],
-        [.Point { x: 20.0, y: 10.0 }],
-        [.Point { x: 30.0, y: 0.0 }],
-        [.Button { code: 272, pressed: false }, .Point { x: 1.0, y: 1.0 }],
+        DevicePart { moves: [.Point { x: 0.0, y: 0.0 }, .Point { x: 10.0, y: 20.0 }, .Button { code: 272, pressed: true }] },
+        DevicePart { pause_ns: 4_000_000, moves: [.Point { x: 20.0, y: 10.0 }] },
+        DevicePart { pause_ns: 4_000_000, moves: [.Point { x: 30.0, y: 0.0 }] },
+        DevicePart { pause_ns: 4_000_000, moves: [.Button { code: 272, pressed: false }, .Point { x: 1.0, y: 1.0 }] },
     ]
+}
+
+test "niri client: a path takes a frame for each move, or its duration, and lets go at once" {
+    let points: Vec<Pt> = [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.0, y: 4.0 }, Pt { x: 5.0, y: 6.0 }]
+    for (duration_ms, pause_ns) in [(0u32, 16_000_000i64), (100, 50_000_000), (1, 1_000_000)] {
+        let parts = device_moves([.Path { points: points.clone(), button: "right", duration_ms }, .Move { x: 0.0, y: 0.0 }])?
+        assert parts == [
+            DevicePart { moves: [.Point { x: 1.0, y: 2.0 }, .Button { code: 273, pressed: true }] },
+            DevicePart { pause_ns, moves: [.Point { x: 3.0, y: 4.0 }] },
+            DevicePart { pause_ns, moves: [.Point { x: 5.0, y: 6.0 }] },
+            DevicePart { moves: [.Button { code: 273, pressed: false }, .Point { x: 0.0, y: 0.0 }] },
+        ]
+    }
+    let dot: Vec<Pt> = [Pt { x: 1.0, y: 2.0 }]
+    for short in [dot, []] { assert (try device_moves([.Path { points: short.clone() }])) is .Err(.Protocol { .. }) }
 }
 
 test "niri client: points are sent in sixteenths of a pixel, and stay on the output" {
@@ -352,6 +367,7 @@ priv fn use_fake_niri(niri: str, wayland: str) -> Vec<NiriCapture>
             .Click { x: 1.5, y: 0.25, clicks: 2 }, .Scroll { x: 0.0, y: 0.0, dx: -1.5, dy: 45.0 }, .Type { text: "A1" }, .Key { key: "c", mods: ["Ctrl"] },
         ])?
         NiriTransport.send_events("DP-4", 2, 1, [.Drag { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.5, button: "right", steps: 1 }])?
+        NiriTransport.send_events("DP-4", 2, 1, [.Path { points: [Pt { x: 0.0, y: 0.0 }, Pt { x: 1.0, y: 0.5 }, Pt { x: 0.5, y: 0.0 }] }])?
         let refused = try NiriTransport.send_events("HDMI-A-2", 2, 1, [.Move { x: 0.0, y: 0.0 }])
         assert refused is .Err(.Protocol { .. }) && "$refused".contains("not here")
         assert (try NiriTransport.capture_output("DP-4", false)) is .Err(.Io { .. })
@@ -391,7 +407,8 @@ test "niri client: captures and input over live sockets" {
             "to 0/32 0/16", ".", "source 0", "axis 0 45.0", "axis 1 -1.5", ".",
             "mods 1", "key 30 1", "key 30 0", "mods 0", "key 2 1", "key 2 0", "mods 0",
             "key 29 1", "mods 4", "key 46 1", "key 46 0", "key 29 0", "mods 0",
-            "to 0/32 0/16", ".", "button 273 1", ".", "to 16/32 8/16", ".", "button 273 0", ".", "pointer on 5",
+            "to 0/32 0/16", ".", "button 273 1", ".", "to 16/32 8/16", ".", "button 273 0", ".",
+            "to 0/32 0/16", ".", "button 272 1", ".", "to 16/32 8/16", ".", "to 8/32 0/16", ".", "button 272 0", ".", "pointer on 5",
         ] { expected.push(told.clone()) }
         assert log == expected
     }

@@ -31,16 +31,16 @@ priv fn call_tool(setup: McpSetup, name: str, args: str) -> str
     mcp_exchange(setup, mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")
 }
 
-test "mcp: offers four tools and no more" {
+test "mcp: offers five tools and no more" {
     provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
         let session = mcp_session()?
         mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZE)
         mcp_exchange(McpSetup {}, mut session, MCP_INITIALIZED)
         let listed = mcp_exchange(McpSetup {}, mut session, MCP_LIST)
-        for name in ["desktop_targets", "desktop_look", "desktop_run", "desktop_handoff"] {
+        for name in ["desktop_targets", "desktop_look", "desktop_run", "desktop_eval", "desktop_handoff"] {
             assert listed.contains("\"name\":\"$name\"")
         }
-        assert listed.split("\"inputSchema\"").len() == 5
+        assert listed.split("\"inputSchema\"").len() == 6 && listed.contains("declare const desktop")
     }
 }
 
@@ -91,6 +91,21 @@ test "mcp: run takes flat steps, goes by the setup of the server, and writes its
     }
 }
 
+test "mcp: eval runs a script with its args, and one that fails is an answer" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), NoKey } {
+        let args = r#"{"code":"desktop.key(args.keys[0]); return args.n * 2","args":{"n":21,"keys":["a"]},"return_frame":"always"}"#
+        let answer = call_tool(McpSetup { journal: .Some("/j") }, "desktop_eval", args)?
+        assert answer.contains(r#""ok":true,"value_json":"42""#) && answer.contains(r#""events_applied":1"#) && answer.contains(r#""type":"image""#)
+        assert read_journal("/j")?.len() == 2
+        let cut = call_tool(McpSetup {}, "desktop_eval", r#"{"target":"editor","name":"x.ts","code":"while (true) {}","limits":{"max_steps":1000},"return_frame":"never"}"#)?
+        assert cut.contains(r#""ok":false"#) && cut.contains("maxSteps") && !cut.contains("\"isError\":true")
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[boxed("it", 0.55)], [boxed("it", 0.9)]]) } {
+        call_tool(McpSetup { model: .Local, escalate: .Some(.Small) }, "desktop_eval", r#"{"code":"d1.box('A.')"}"#)?
+        assert asked_models() == ["d1-2B", "d1.3"]
+    }
+}
+
 test "mcp: every action has its own parts" {
     let at = r#""at":{"token":"f0","x":1.5,"y":2.0}"#
     let cases: Vec<(str, ReflexStep)> = [
@@ -113,13 +128,20 @@ test "mcp: every action has its own parts" {
         (r#"{"action":"key","key":"a","mods":["Ctrl"],"ignore_rects":[{"x":1,"y":2,"width":3,"height":4}]}"#, ReflexStep {
             action: .Key { key: "a", mods: ["Ctrl"] }, ignore_rects: [Rect { x: 1, y: 2, width: 3, height: 4 }],
         }),
+        ("{\"action\":\"path\",\"points\":[{\"x\":1,\"y\":2},{\"x\":3.5,\"y\":4}],\"duration_ms\":90,\"button\":\"right\",$at}", ReflexStep {
+            action: .Path { points: [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.5, y: 4.0 }], button: "right", duration_ms: 90 },
+            at: .Some(DirectPoint { token: tok("f0"), x: 1.5, y: 2.0 }),
+        }),
+        (r#"{"action":"script","name":"n","code":"1","args":{"a":[1]}}"#, ReflexStep { action: .Script { name: "n", code: "1", args_json: r#"{"a":[1]}"# } }),
+        (r#"{"action":"script","path":"/a.ts"}"#, ReflexStep { action: .Script { path: .Some("/a.ts") } }),
     ]
     for (args, step) in cases { assert build_step(decode_args(args)?)? == step }
     for args in [
         r#"{"action":"fly"}"#, r#"{"action":"click","text":"x"}"#, r#"{"action":"type","text":"x","key":"a"}"#,
         r#"{"action":"click","dy":1}"#, r#"{"action":"key","key":"a","button":"left"}"#, r#"{"action":"double-click","clicks":2}"#,
         r#"{"action":"click","redact":true}"#, r#"{"action":"click","to_referent":"B."}"#, r#"{"action":"move","steps":3}"#,
-        r#"{"action":"drag","clicks":2}"#,
+        r#"{"action":"drag","clicks":2}"#, r#"{"action":"click","points":[{"x":1,"y":2}]}"#, r#"{"action":"drag","duration_ms":2}"#,
+        r#"{"action":"click","code":"1"}"#, r#"{"action":"path","args":1}"#, r#"{"action":"script","text":"1"}"#,
     ] {
         assert (try build_step(decode_args(args)?)) is .Err(.InvalidInput { .. })
     }
@@ -138,6 +160,8 @@ test "mcp: bad arguments and failures are results the client can read" {
             ("desktop_look", r#"{"target":"editor","model":"huge"}"#, "huge"),
             ("desktop_look", r#"{"target":"editor","ask":[{"name":"a","kind":"guess","instructions":"x"}]}"#, "unknown kind"),
             ("desktop_targets", r#"{"x":1}"#, "x"),
+            ("desktop_eval", r#"{"target":"editor"}"#, "code"),
+            ("desktop_eval", r#"{"code":" "}"#, "the script is empty"),
         ] {
             let answer = call_tool(McpSetup {}, name, args)?
             assert answer.contains("\"isError\":true") && answer.contains(said)

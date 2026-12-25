@@ -61,6 +61,7 @@ pub layer DesktopNiri(): Desktop needs { NiriTransport, std.sys.Clock } {
     {
         let place = place_of_target(target)?
         let seq = shot_seq(place.key, basis)?
+        check_paths(events)?
         let _ = device_moves(events) catch {
             NiriClientError.Protocol { detail } => fail .Unsupported { detail: detail.clone() }
             e => fail niri_failed(e)

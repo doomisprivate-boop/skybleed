@@ -854,6 +854,13 @@ priv enum DeviceMove {
     Mods { mask: u32 }
 }
 
+/// Requests that go out together, some time after the part before them.
+@derive(std.Eq, std.Show)
+priv struct DevicePart {
+    pause_ns: i64 = 0
+    moves: Vec<DeviceMove>
+}
+
 /// A key and whether Shift is held with it.
 @derive(Copy, std.Eq, std.Show)
 priv struct KeyStroke {
@@ -861,11 +868,12 @@ priv struct KeyStroke {
     shift: bool = false
 }
 
-/// What the virtual devices do for `events`. Between two of the parts there must be a moment, for the client to see a drag
-/// move. Fails when there is no key or button for something.
-priv fn device_moves(events: Vec<DesktopEvent>) -> Vec<Vec<DeviceMove>> fails { NiriClientError } {
-    let parts: Vec<Vec<DeviceMove>> = []
+/// What the virtual devices do for `events`, in parts, for the client to see a drag or a path move. Fails when there is no
+/// key or button for something, or a path has no second point.
+priv fn device_moves(events: Vec<DesktopEvent>) -> Vec<DevicePart> fails { NiriClientError } {
+    let parts: Vec<DevicePart> = []
     let part: Vec<DeviceMove> = []
+    let pause_ns: i64 = 0
     for event in events {
         match event {
             .Click { x, y, button, clicks } => {
@@ -882,11 +890,28 @@ priv fn device_moves(events: Vec<DesktopEvent>) -> Vec<Vec<DeviceMove>> fails { 
                 part.push(.Button { code, pressed: true })
                 let moves = drag_moves(steps)
                 for i in 1..=moves {
-                    parts.push(std.mem.take(mut part))
+                    parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+                    pause_ns = DRAG_MOVE_NS
                     let done = i.to_f64() / moves.to_f64()
                     part.push(.Point { x: x1 + (x2 - x1) * done, y: y1 + (y2 - y1) * done })
                 }
-                parts.push(std.mem.take(mut part))
+                parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+                part.push(.Button { code, pressed: false })
+            }
+            .Path { points, button, duration_ms } => {
+                if points.len() < 2 {
+                    fail .Protocol { detail: "a path needs at least 2 points" }
+                }
+                let code = button_code(button)?
+                part.push(.Point { x: points[0].x, y: points[0].y })
+                part.push(.Button { code, pressed: true })
+                for i in 1..points.len() {
+                    parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+                    pause_ns = path_step_ms(points.len(), duration_ms).to_i64() * 1_000_000
+                    part.push(.Point { x: points[i].x, y: points[i].y })
+                }
+                parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+                pause_ns = 0
                 part.push(.Button { code, pressed: false })
             }
             .Move { x, y } => part.push(.Point { x, y })
@@ -908,7 +933,7 @@ priv fn device_moves(events: Vec<DesktopEvent>) -> Vec<Vec<DeviceMove>> fails { 
             .Key { key, mods } => part.append_copy(chord_moves(key, mods)?)
         }
     }
-    parts.push(move part)
+    parts.push(DevicePart { pause_ns, moves: part })
     parts
 }
 
@@ -993,12 +1018,10 @@ priv fn NiriLink.send_input(mut l: NiriLink, name: str, width: u32, height: u32,
     let parts = device_moves(events)?
     let at = l.begin(name)?
     let (pointer, keyboard) = (l.pointer_on(at)?, l.keyboard)
-    for i in 0..parts.len() {
-        if i > 0 {
-            std.sys.Clock.sleep(std.time.Duration { ns: DRAG_MOVE_NS })
-        }
+    for part in parts {
+        std.sys.Clock.sleep(std.time.Duration { ns: part.pause_ns })
         let time = monotonic_ms().to_u32()
-        for step in parts[i] {
+        for step in part.moves {
             l.put() { mut w => try step.encode(mut w, pointer, keyboard, time, width, height) }?
         }
         l.flush()?

@@ -28,9 +28,10 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood t
   - `Desktop`: minimal capability-explicit desktop surface abstraction (`Desktop.Argos` first-class over `agent.sock` + `SCM_RIGHTS` memfd; `Desktop.Niri` via `bwl` Wayland client bindings + `$NIRI_SOCKET`; `Desktop.Replay` for deterministic fault-injection; future `Desktop.Bleed`). Core executor code never names a backend directly.
 - Never build heavy OS/DOM workarounds (no AT-SPI2/D-Bus, no custom CDP DOM scrapers).
 
-### 2. Fast reflex execution & plan caching
-- Expose `desktop_targets`, `desktop_look`, `desktop_run` (step bursts, lookahead grounding, optional `expect` verify), and explicit opt-in `desktop_handoff` over MCP (`pkg/mcp` stdio) and CLI.
-- Every run appends a structured JSONL journal that doubles as offline calibration, eval fixtures, replayable cached plans, and input to the optional separate `pkg/ui` inspector.
+### 2. Fast reflex execution, embedded PsychoScript & plan caching
+- Expose `desktop_targets`, `desktop_look`, `desktop_run` (step bursts, lookahead grounding, continuous `Path` strokes, pinned Mode A2 `script` steps, optional `expect` verify), `desktop_eval` (Mode A1 embedded pure-Blood PsychoScript with `desktop.*` + `d1.*`), and explicit opt-in `desktop_handoff` over MCP (`pkg/mcp` stdio) and CLI (`targets`, `look`, `run`, `do`, `eval`, `types`, `handoff`, `conformance`, `journal`, `mcp`).
+- **Zero-`d1` lazy `Decider` invariant:** `desktop.*`-only scripts and direct coordinate/key/path commands MUST work with unset `LIQUID_API_KEY`, no local sidecar, and zero model calls; `Decider` is only invoked when `d1.*` or visual grounding is actually requested.
+- Every run appends a structured JSONL journal (`ScriptStarted`/`ScriptEnded` included) that doubles as offline calibration, eval fixtures, replayable cached plans, and input to the optional separate `pkg/ui` inspector.
 
 ### 3. Speed & anti-stupidity guards (never safety bureaucracy)
 - Freshness (`InputGuard.Region`) uses `argos` `expect_seq` / `damage_rects` + exact pixel-diff fallback (and region hash checks on `niri`) purely for **speed and accuracy** (avoiding mis-clicks on shifting frames and reusing lookahead boxes across multi-field bursts).

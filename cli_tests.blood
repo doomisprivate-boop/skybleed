@@ -21,14 +21,15 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
         (["--backend=argos", "--socket", "/s"], argos_at("/s")),
     ]
     let commands: Vec<Vec<str>> = [
-        ["targets"], ["look"], ["run", "press a"], ["do", "g"], ["handoff", "--reason", "r"], ["conformance"], ["mcp"],
+        ["targets"], ["look"], ["run", "press a"], ["do", "g"], ["eval", "--code", "1"], ["handoff", "--reason", "r"],
+        ["conformance"], ["mcp"],
     ]
     for (options, backend) in cases {
         for command in commands {
             let got: Option<BackendChoice> = match parse_cli_args(args_of(command, options))? {
-                .Targets { backend } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. } | .Handoff { backend, .. }
-                | .Conformance { backend, .. } | .Mcp { backend, .. } => .Some(backend.clone())
-                .Journal { .. } => .None
+                .Targets { backend } | .Look { backend, .. } | .Run { backend, .. } | .Do { backend, .. } | .Eval { backend, .. }
+                | .Handoff { backend, .. } | .Conformance { backend, .. } | .Mcp { backend, .. } => .Some(backend.clone())
+                .Journal { .. } | .Types => .None
             }
             assert got == .Some(backend.clone())
         }
@@ -44,7 +45,7 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
 }
 
 test "cli: --local is the model on this computer, at the sidecar or where told" {
-    let commands: Vec<Vec<str>> = [["look"], ["run", "press a"], ["do", "g"], ["mcp"]]
+    let commands: Vec<Vec<str>> = [["look"], ["run", "press a"], ["do", "g"], ["eval", "--code", "1"], ["mcp"]]
     let cases: Vec<(Vec<str>, str)> = [
         (["--local"], "http://127.0.0.1:8712/decisions/v1/systemone"),
         (["--local-endpoint", "http://localhost:1/", "--local"], "http://localhost:1/"),
@@ -52,7 +53,9 @@ test "cli: --local is the model on this computer, at the sidecar or where told" 
     for command in commands {
         for (options, endpoint) in cases {
             let (access, model): (ModelAccess, ModelTier) = match parse_cli_args(args_of(command, options))? {
-                .Look { access, model, .. } | .Run { access, model, .. } | .Do { access, model, .. } => (access.clone(), model)
+                .Look { access, model, .. } | .Run { access, model, .. } | .Do { access, model, .. } | .Eval { access, model, .. } => {
+                    (access.clone(), model)
+                }
                 .Mcp { access, setup, .. } => (access.clone(), setup.model)
                 _ => (ModelAccess {}, .Small)
             }
@@ -131,6 +134,33 @@ test "cli: run takes plain steps, do takes a goal, and neither needs a target" {
     assert parse_cli_args(["handoff", "--socket", "/s", "--reason", "r"])? == .Handoff { backend: argos_at("/s"), target: .None, reason: "r" }
 }
 
+test "cli: eval takes a script from a file or as it is, and types takes nothing" {
+    assert parse_cli_args(["eval", "--socket", "/s", "--code", "return 1"])? == .Eval {
+        backend: argos_at("/s"), access: ModelAccess {}, target: .None, script: .Given { code: "return 1" }, args_json: "{}", journal: .None,
+        model: .Small, escalate: .Some(.Ultra), return_frame: .OnStop,
+    }
+    let all = [
+        "eval", "--backend", "argos", "--socket", "/s", "--target", "win:7", "--file", "/a.ts", "--args", "[1]", "--journal", "/j", "--local",
+        "--escalate", "none", "--return-frame", "always", "--endpoint", "https://e", "--local-endpoint", "http://localhost:1/",
+    ]
+    assert parse_cli_args(all)? == .Eval {
+        backend: argos_at("/s"), access: ModelAccess { endpoint: "https://e", local_endpoint: .Some("http://localhost:1/") },
+        target: .Some(win7()), script: .File { path: "/a.ts" }, args_json: "[1]", journal: .Some("/j"), model: .Local, escalate: .None,
+        return_frame: .Always,
+    }
+    assert parse_cli_args(["types"])? is .Types
+    let wrong: Vec<Vec<str>> = [
+        ["eval"], ["eval", "--code", ""], ["eval", "--file", "/a", "--code", "1"], ["eval", "--code", "1", "--args", "{"], ["eval", "/a.ts"],
+        ["types", "--socket", "/s"], ["types", "x"], ["run", "--code", "1", "press a"],
+    ]
+    for args in wrong { assert (try parse_cli_args(args)) is .Err(.InvalidInput { .. }) }
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.ts", "return 2")?
+        assert load_script(.File { path: "/a.ts" })? == ("/a.ts", "return 2") && load_script(.Given { code: "1" })? == ("<eval>", "1")
+        assert (try load_script(.File { path: "/none" })) is .Err(.InvalidInput { .. })
+    }
+}
+
 test "pick_target: the one given, or the one with the focus, or the first, or none" {
     let window = replay_scene(isolated_caps()).targets[0].clone()
     let a = TargetInfo { id: TargetId { value: "a" }, focused: false, ..window.clone() }
@@ -196,6 +226,10 @@ test "parse_plain_step: reads every kind of step" {
         }),
         ("drag 3,4 to The bin", ReflexStep { action: .Drag { to_referent: "The bin" }, at: now_at(3.0, 4.0) }),
         ("drag The box to 5,6", ReflexStep { action: .Drag { to_x: .Some(5.0), to_y: .Some(6.0) }, referent: "The box" }),
+        ("script /a.ts", ReflexStep { action: .Script { path: .Some("/a.ts") } }),
+        (r#"script '/my dir/a.ts' {"n": 30} | expect Full?"#, ReflexStep {
+            action: .Script { path: .Some("/my dir/a.ts"), args_json: r#"{"n": 30}"# }, expect: .Some("Full?"),
+        }),
         ("click Save | expect Is it saved?", ReflexStep { expect: .Some("Is it saved?"), ..click_on("Save") }),
         ("type 'a | expect b' | expect 'Is it there?'", ReflexStep { expect: .Some("Is it there?"), ..type_into("", "a | expect b") }),
         ("press Enter | EXPECT Done?", ReflexStep { expect: .Some("Done?"), ..press_key("Return") }),
@@ -207,7 +241,8 @@ test "parse_plain_step: refuses what is no step, and names it" {
     for raw in [
         "", " ", "click", "click ''", "fly to A", "type", "type ''", "type  into A", "press", "press Ctrl+", "press +", "press a++b",
         "scroll", "scroll sideways", "scroll down far", "scroll down 0", "scroll down -5", "scroll down 5 The list", "scroll down on",
-        "scroll down inf", "drag A", "drag A to", "drag to B", "drag '' to B", "drag 'A to B'", "click A | expect ''",
+        "scroll down inf", "drag A", "drag A to", "drag to B", "drag '' to B", "drag 'A to B'", "click A | expect ''", "script", "script ''",
+        "script /a.ts {", "script /a b",
     ] {
         let read = try parse_plain_step(raw)
         assert read is .Err(.InvalidInput { .. })
