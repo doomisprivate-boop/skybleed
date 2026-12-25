@@ -129,6 +129,7 @@ type DesktopEvent =
   | { Move: { x: number; y: number } }
   | { Scroll: { x: number; y: number; dx: number; dy: number } }
   | { Type: { text: string; redact?: boolean } }
+  /** key may be a chord, such as "ctrl+shift+t". */
   | { Key: { key: string; mods?: string[] } };
 
 /** What must not have changed since the last frame that the script looked at or settled on. "None" is the default. */
@@ -155,7 +156,8 @@ declare const desktop: {
   scroll(x: number, y: number, dx: number, dy: number): InputOutcome;
   /** Types into what has the focus. */
   type(text: string, opts?: Guarded & { redact?: boolean }): InputOutcome;
-  /** Such as key("Return") or key("s", ["Ctrl"]). */
+  /** A key or a chord, such as key("Return"), key("ctrl+shift+t") or key("s", ["Ctrl"]). The names of keys and of the
+   * modifiers Ctrl, Shift, Alt and Super may be in any case. A letter is the key it stands on: key("shift+a") gives A. */
   key(key: string, mods?: string[]): InputOutcome;
   /** Applies all events in one go, and returns also what kept them from it. */
   act(events: DesktopEvent[], guard?: InputGuard): InputOutcome;
@@ -522,8 +524,40 @@ priv fn ScriptRun.show(mut s: ScriptRun, move frame: DesktopFrame) {
     s.current = true
 }
 
-/// Applies `events`. When `all` of them must be, anything else fails.
-priv fn ScriptRun.act(mut s: ScriptRun, events: Vec<DesktopEvent>, guard: InputGuard, all: bool) -> str needs { Desktop } fails { ps.Failure } {
+/// `event` with the names that [[Desktop]] knows, when it is a key.
+priv fn named_key(event: DesktopEvent) -> DesktopEvent fails { ps.Failure } {
+    match event {
+        .Key { key, mods } => {
+            let (last, held) = read_chord(key, mods)?
+            .Key { key: last, mods: held }
+        }
+        _ => event.clone()
+    }
+}
+
+/// The key in `chord`, such as `ctrl+shift+t`, and the modifiers before it together with `mods`, each of them once.
+priv fn read_chord(chord: str, mods: Vec<str>) -> (str, Vec<str>) fails { ps.Failure } {
+    // One character is a key, also when it is a plus or a space.
+    let parts: Vec<str> = if chord.len() == 1 { [chord.clone()] } else { [p.trim() for p in chord.split("+")] }
+    if parts.contains("") {
+        fail ps.failure("InvalidInput", "'$chord' names no key, expected one such as 'Return' or 'ctrl+shift+t'")
+    }
+    let last = known_key(parts[parts.len() - 1])
+    let asked = parts.slice(0, parts.len() - 1)
+    for name in mods { asked.push(name.trim()) }
+    let held: Vec<str> = []
+    for name in asked {
+        let .Some(known) = alias_of(name, MOD_ALIASES) else {
+            fail ps.failure("InvalidInput", "'$name' is no modifier of '$chord', expected Ctrl, Shift, Alt or Super")
+        }
+        if !held.contains(known) { held.push(known) }
+    }
+    (last, held)
+}
+
+/// Applies what is `asked`. When `all` of them must be, anything else fails.
+priv fn ScriptRun.act(mut s: ScriptRun, asked: Vec<DesktopEvent>, guard: InputGuard, all: bool) -> str needs { Desktop } fails { ps.Failure } {
+    let events = [named_key(e)? for e in asked]
     if s.basis is .None {
         s.see()?
     }

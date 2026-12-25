@@ -164,6 +164,27 @@ test "argos client: idle and damage results decode" {
     assert damage.overflowed && damage.rects == [Rect { x: 0, y: 1, width: 2, height: 3 }]
 }
 
+test "argos client: a wait for damage tells whether it came, and running out of time is no failure" {
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, bwl.ScmSys } {
+        let d = FakeDaemon.open()?
+        defer FakeDaemon.close(move d)
+        d.asked()?
+        let wait = WireDamageWait { win_id: 3, since_seq: 17, timeout_ms: 800 }
+        let drawn = r#""result":{"win_id":3,"pid":9,"app_id":"calc","title":"","width":80,"height":24,"mapped":true,"damage_seq":20}"#
+        std.sys.Net.send(d.far, reply_line(2, drawn))?
+        assert await_damage(mut d.client, wait)?
+        assert d.asked()?.contains(r#""method":"wait_damage","params":{"win_id":3,"since_seq":17,"timeout_ms":800}"#)
+        std.sys.Net.send(d.far, reply_line(3, r#""error":{"code":-32003,"message":"wait_damage timed out"}"#))?
+        assert !await_damage(mut d.client, wait)?
+        std.sys.Net.send(d.far, reply_line(4, r#""error":{"code":-32001,"message":"window 3 not found"}"#))?
+        assert (try await_damage(mut d.client, wait)) == .Err(.Rpc { code: -32001, message: "window 3 not found" })
+        // None of these cost the connection, and its end is a failure.
+        assert d.client.link is .Some(_)
+        std.sys.Net.shutdown_write(d.far)?
+        assert (try await_damage(mut d.client, wait)) is .Err(.Io { .. })
+    }
+}
+
 test "argos client: a broken connection is closed, not used again" {
     provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, bwl.ScmSys } {
         for reply in [reply_line(99, "\"result\":null"), "nonsense\n"] {

@@ -16,29 +16,43 @@ priv struct NiriScript {
     ]
     /// Served in order. The last one stays.
     frames: Vec<NiriCapture>
+    /// How many lists still show the old focus after a change of it, and what gets it then.
+    focus_lag: u64 = 0
+    pending: Option<str> = .None
+    lag_left: u64 = 0
+    /// What is asked to take the focus goes away instead.
+    closes: bool = false
+    /// Whether `calls` tells of lists too.
+    tells_lists: bool = false
     calls: Vec<str> = []
 }
 
 priv service NiriSpy {
-    /// The captures, focus changes and input since the last time, in order.
+    /// The captures, focus changes, input and, when asked for, lists since the last time, in order.
     fn take_niri_calls() -> Vec<str>
 }
 
 priv layer ScriptedNiri(move start: NiriScript): NiriTransport, NiriSpy {
     let held: std.sync.Shared<std.sync.Mutex<NiriScript>> = std.sync.Shared.new_mutex(start)
 
-    fn list_outputs() -> Vec<NiriOutputInfo> { held.with_mutex(|mut s: NiriScript| -> Vec<NiriOutputInfo> { s.outputs.clone() }) }
-    fn list_windows() -> Vec<NiriWindowInfo> { held.with_mutex(|mut s: NiriScript| -> Vec<NiriWindowInfo> { s.windows.clone() }) }
+    fn list_outputs() -> Vec<NiriOutputInfo> { held.with_mutex(|mut s: NiriScript| -> Vec<NiriOutputInfo> {
+        s.listed("outputs")
+        s.outputs.clone()
+    }) }
+    fn list_windows() -> Vec<NiriWindowInfo> { held.with_mutex(|mut s: NiriScript| -> Vec<NiriWindowInfo> {
+        s.listed("windows")
+        s.windows.clone()
+    }) }
     fn focus_window(window_id: u64) {
         held.with_mutex(|mut s: NiriScript| -> () {
-            s.calls.push("focus $window_id")
-            for w in mut s.windows { w.focused = w.id == window_id }
+            if s.closes { s.windows.retain { w => w.id != window_id } }
+            s.ask_focus("$window_id")
         })
     }
     fn focus_output(output_name: str) {
         held.with_mutex(|mut s: NiriScript| -> () {
-            s.calls.push("focus $output_name")
-            for o in mut s.outputs { o.focused = o.name == output_name }
+            if s.closes { s.outputs.retain { o => o.name != output_name } }
+            s.ask_focus(output_name)
         })
     }
     fn capture_output(output_name: str, with_damage: bool) -> NiriCapture {
@@ -55,6 +69,31 @@ priv layer ScriptedNiri(move start: NiriScript): NiriTransport, NiriSpy {
         })
     }
     fn take_niri_calls() -> Vec<str> { held.with_mutex(|mut s: NiriScript| -> Vec<str> { std.mem.take(mut s.calls) }) }
+}
+
+priv fn NiriScript.listed(mut s: NiriScript, what: str) {
+    if s.tells_lists { s.calls.push(what.clone()) }
+    if s.lag_left > 0 {
+        s.lag_left -= 1
+    } else {
+        s.shift_focus()
+    }
+}
+
+priv fn NiriScript.ask_focus(mut s: NiriScript, name: str) {
+    s.calls.push("focus $name")
+    s.pending = .Some(name.clone())
+    s.lag_left = s.focus_lag
+}
+
+/// Gives the focus to the window or the output that was asked to take it.
+priv fn NiriScript.shift_focus(mut s: NiriScript) {
+    let .Some(name) = std.mem.replace(mut s.pending, .None) else { return }
+    if s.outputs.any(|o| o.name == name) {
+        for o in mut s.outputs { o.focused = o.name == name }
+    } else {
+        for w in mut s.windows { w.focused = "${w.id}" == name }
+    }
 }
 
 /// A picture of 100x100 pixels in which those at `pixels` differ from the plain one.
@@ -115,6 +154,47 @@ test "desktop niri: only a target without the focus is brought up" {
         Desktop.act(TargetId { value: "niri:12" }, basis, [.Key { key: "a" }], .None)?
         assert NiriSpy.take_niri_calls()
             == ["capture HDMI-A-2 false", "focus 12", r#"send HDMI-A-2 100x100 [{"Key":{"key":"a","mods":[]}}]"#]
+    }
+}
+
+priv fn foot() -> TargetId { TargetId { value: "niri:12" } }
+
+test "desktop niri: input waits until the target has the focus, also without a guard" {
+    let script = NiriScript { frames: [shown([])], focus_lag: 2, tells_lists: true }
+    let keys: Vec<DesktopEvent> = [.Key { key: "t", mods: ["Ctrl"] }]
+    provide { std.sys.Clock.Test, ScriptedNiri(script.clone()), DesktopNiri } {
+        let basis = Desktop.capture(foot(), true)?.token
+        Desktop.capture(chrome(), true)?
+        NiriSpy.take_niri_calls()
+        let before_ns = std.sys.Clock.now()
+        let input = "send HDMI-A-2 100x100 ${std.json.encode(keys)}"
+        assert Desktop.act(foot(), basis, keys, .None)? is .Applied { applied: 1, proof: .Unchecked, .. }
+        // The first list finds the target. Of the others two still show the old focus.
+        assert NiriSpy.take_niri_calls() == ["windows", "focus 12", "windows", "windows", "windows", input.clone()]
+        assert std.sys.Clock.now() - before_ns == 30_000_000
+        // Now it has the focus, so nothing is asked for.
+        Desktop.act(foot(), basis, keys, .None)?
+        assert NiriSpy.take_niri_calls() == ["windows", input]
+    }
+    provide { std.sys.Clock.Test, ScriptedNiri(script), DesktopNiri } {
+        Desktop.capture(TargetId { value: "output:HDMI-A-2" }, true)?
+        assert NiriSpy.take_niri_calls() == ["outputs", "focus HDMI-A-2", "outputs", "outputs", "outputs", "capture HDMI-A-2 false"]
+    }
+}
+
+test "desktop niri: nothing is sent when the target goes away or never takes the focus" {
+    let other = TargetId { value: "output:HDMI-A-2" }
+    for (target, token) in [(foot(), "niri:12:1"), (other, "niri:output:HDMI-A-2:1")] {
+        provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])], closes: true }), DesktopNiri } {
+            let ended = try Desktop.act(target, tok(token), press(), .None)
+            assert ended is .Err(.NotFound { detail }) && detail.contains("disappeared while waiting for focus")
+            assert NiriSpy.take_niri_calls().len() == 1
+        }
+        provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([])], focus_lag: 1000 }), DesktopNiri } {
+            let ended = try Desktop.act(target, tok(token), press(), .None)
+            assert ended is .Err(.Protocol { detail }) && detail.contains("did not take focus within 500 ms")
+            assert NiriSpy.take_niri_calls().len() == 1 && std.sys.Clock.now() == 510_000_000
+        }
     }
 }
 
@@ -234,6 +314,43 @@ test "desktop niri: settle waits until nothing but what is ignored moves" {
         assert !Desktop.settle(chrome(), since, 100, 90, [])?.quiet
         assert std.sys.Clock.now() == 90_000_000
         assert !Desktop.settle(chrome(), since, 100, 500, [])?.quiet
+    }
+}
+
+test "desktop niri: a target that shows no change yet gets more time" {
+    let blank = [shown([]) for _ in 0u64..12]
+    let late = blank.clone()
+    late.push(shown([(50, 50)]))
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: late.clone() }), DesktopNiri } {
+        let since = Desktop.capture(chrome(), true)?.token
+        let settled = Desktop.settle(chrome(), since, 200, 2500, [])?
+        assert settled.quiet && settled.changed_rects == [Rect { x: 50, y: 50, width: 1, height: 1 }]
+        // It changed at 440 ms, and stood still for 200 ms from there.
+        assert std.sys.Clock.now() == 640_000_000
+    }
+    // Without a change, or with one that is ignored, the wait ends with the grace, or with the time when that is sooner.
+    let caret: Vec<Rect> = [Rect { x: 50, y: 50, width: 1, height: 1 }]
+    for (timeout_ms, ended_ms) in [(2500u64, 1000u64), (520, 520)] {
+        provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: late.clone() }), DesktopNiri } {
+            let since = Desktop.capture(chrome(), true)?.token
+            let settled = Desktop.settle(chrome(), since, 200, timeout_ms, caret)?
+            assert settled.quiet && settled.changed_rects.is_empty() && settled.ignored_updates == 1
+            assert std.sys.Clock.now() == ended_ms * 1_000_000
+        }
+    }
+    // One that changed already is not waited for longer.
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([]), shown([(1, 1)])] }), DesktopNiri } {
+        let since = Desktop.capture(chrome(), true)?.token
+        assert Desktop.settle(chrome(), since, 200, 2500, [])?.quiet && std.sys.Clock.now() == 200_000_000
+    }
+}
+
+test "desktop niri: scripts draw and type" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedNiri(NiriScript { frames: [shown([])] }), DesktopNiri, NoKey } {
+        let drawn = desktop_eval(DesktopEvalRequest { target: .None, args_json: r#"{"cx":50,"cy":50,"r":20}"#, ..eval_of(CIRCLE) })?
+        assert drawn.value_json == r#"{"n":33,"applied":1}"#
+        assert desktop_eval(DesktopEvalRequest { target: .None, ..eval_of(FILL) })?.events_applied == 60
+        assert NiriSpy.take_niri_calls().len() == 1 + 1 + 1 + 60
     }
 }
 

@@ -96,6 +96,7 @@ pub struct ArgosWindowInfo {
 pub service ArgosTransport {
     fn list_windows() -> Vec<ArgosWindowInfo> fails { ArgosClientError }
     fn read_frame(win_id: u64, include_popups: bool) -> RawFrame fails { ArgosClientError }
+    fn wait_damage(win_id: u64, since_seq: u64, timeout_ms: u64) -> bool fails { ArgosClientError }
     fn wait_idle(win_id: u64, quiet_ms: u64, timeout_ms: u64, ignore_rects: Vec<Rect>) -> IdleStatus fails { ArgosClientError }
     fn damage_rects(win_id: u64, since_seq: u64) -> DamageSince fails { ArgosClientError }
     fn pointer_click(win_id: u64, x: f64, y: f64, button: str, clicks: u32, expect_seq: u64) -> InputApplyOutcome fails { ArgosClientError }

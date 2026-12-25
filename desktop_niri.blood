@@ -8,6 +8,11 @@ namespace skybleed
 /// Between two looks at a target that is to settle.
 priv const LOOK_EVERY_MS: u64 = 40
 
+/// Between two looks whether a target has got the focus, and how long and how often it is looked for.
+priv const FOCUS_POLL_MS: u64 = 15
+priv const FOCUS_WAIT_MS: u64 = 500
+priv const MAX_FOCUS_POLLS: u64 = 40
+
 /// One of the last pictures. The `damage_seq` of `raw` is the number in its token.
 priv struct NiriShot {
     key: str
@@ -118,14 +123,48 @@ priv fn place_of_target(target: TargetId) -> NiriPlace needs { NiriTransport } f
     fail .NotFound { detail: "no output or window is named '$name'" }
 }
 
-/// Gives the focus to the target unless it has it. That also brings a window into view.
-priv fn NiriPlace.bring_up(place: NiriPlace) needs { NiriTransport } fails { NiriClientError } {
+/// Gives the focus to the target unless it has it, which also brings a window into view. Returns once the target has it, as
+/// keys go to whatever has the focus.
+priv fn NiriPlace.bring_up(place: NiriPlace) needs { NiriTransport, std.sys.Clock } fails { NiriClientError } {
     if place.focused {
         return
     }
     match place.window {
         .Some(id) => NiriTransport.focus_window(id)?
         .None => NiriTransport.focus_output(place.output)?
+    }
+    let deadline = monotonic_ms().saturating_add(FOCUS_WAIT_MS)
+    for _ in 0..MAX_FOCUS_POLLS {
+        if place.has_focus()? {
+            return
+        }
+        if monotonic_ms() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: FOCUS_POLL_MS.to_i64() * 1_000_000 })
+    }
+    fail .Protocol { detail: "target '${place.key}' did not take focus within $FOCUS_WAIT_MS ms" }
+}
+
+/// Whether the target has the focus now. Fails `NotFound` once it is gone.
+priv fn NiriPlace.has_focus(place: NiriPlace) -> bool needs { NiriTransport } fails { NiriClientError } {
+    match place.window {
+        .Some(id) => {
+            for w in NiriTransport.list_windows()? {
+                if w.id == id {
+                    return w.focused
+                }
+            }
+            fail .NotFound { detail: "window $id disappeared while waiting for focus" }
+        }
+        .None => {
+            for o in NiriTransport.list_outputs()? {
+                if o.name == place.output {
+                    return o.focused
+                }
+            }
+            fail .NotFound { detail: "output ${place.output} disappeared while waiting for focus" }
+        }
     }
 }
 
@@ -170,7 +209,8 @@ priv fn capture_place(shots: std.sync.Shared<std.sync.Mutex<NiriShots>>, place: 
     DesktopFrame { token: shot_token(place.key, seq), width, height, rgba }
 }
 
-/// [[Desktop.settle]] of `place` since the picture `seq`.
+/// [[Desktop.settle]] of `place` since the picture `seq`. A target that still looks as it did then gets
+/// [[LATE_PAINT_GRACE_MS]] more to show the first change.
 priv fn settle_place(
     shots: std.sync.Shared<std.sync.Mutex<NiriShots>>,
     place: NiriPlace,
@@ -183,7 +223,9 @@ priv fn settle_place(
     fails { NiriClientError }
 {
     let before = kept_shot(shots, place.key, seq)
-    let deadline = monotonic_ms().saturating_add(timeout_ms)
+    let start = monotonic_ms()
+    let deadline = start.saturating_add(timeout_ms)
+    let grace_deadline = std.num.min(deadline, start.saturating_add(quiet_ms).saturating_add(LATE_PAINT_GRACE_MS))
     let latest = place.look()?
     let still_since = monotonic_ms()
     let ignored_updates: u64 = 0
@@ -191,7 +233,8 @@ priv fn settle_place(
     loop {
         let now = monotonic_ms()
         quiet = now.saturating_sub(still_since) >= quiet_ms
-        if quiet || now >= deadline {
+        let unchanged = quiet && now < grace_deadline && before is .Some(_) && changed_since(before, latest, ignore).is_empty()
+        if (quiet && !unchanged) || now >= deadline {
             break
         }
         std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(LOOK_EVERY_MS, deadline - now).to_i64() * 1_000_000 })

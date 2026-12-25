@@ -8,7 +8,7 @@ pub fn cli_usage() -> str {
 
       targets [SESSION]
       look [SESSION] [--target ID] [--image] [--ask-json FILE] [MODELS]
-      run [SESSION] [--target ID] [--journal PATH] [MODELS] [--escalate small|ultra|none]
+      run [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
           [--return-frame on-stop|always|never] STEP... | --steps-json FILE
       do [SESSION] [--target ID] [--max-steps N] [--journal PATH] [MODELS] [--escalate small|ultra|none]
           [--return-frame on-stop|always|never] GOAL
@@ -41,7 +41,7 @@ pub fn cli_usage() -> str {
     around TEXT or WHAT keep words such as into and to from being taken for the step's own.
 
     do goes for a goal by itself, one step at a time, such as do "Search for flights from Warsaw to Zurich".
-    It takes at most 12 steps, or as many as --max-steps tells.
+    Both run and do take at most 12 steps, or as many as --max-steps tells, up to 1000.
 
     eval runs a script in TypeScript, such as eval --code 'desktop.key("Return"); return desktop.settle().quiet'. What it can
     use is what types prints: desktop acts, d1 asks the decision model, and args is the JSON of --args. A script without d1
@@ -114,6 +114,7 @@ pub enum CliCommand {
         access: ModelAccess
         target: Option<TargetId>
         steps: StepSource
+        budget: ReflexBudget = ReflexBudget {}
         journal: Option<str>
         model: ModelTier
         escalate: Option<ModelTier>
@@ -177,6 +178,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             access,
             target: take_target(mut options),
             steps: step_source(options.remove("--steps-json"), words)?,
+            budget: take_budget(mut options)?,
             journal: options.remove("--journal"),
             model,
             escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
@@ -187,7 +189,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
             access,
             target: take_target(mut options),
             goal: one_goal(words)?,
-            budget: if options.remove("--max-steps") is .Some(n) { sprint_budget(n)? } else { ReflexBudget {} },
+            budget: take_budget(mut options)?,
             journal: options.remove("--journal"),
             model,
             escalate: parse_escalate(options.remove("--escalate") ?? "ultra")?,
@@ -260,6 +262,10 @@ priv fn one_goal(words: Vec<str>) -> str fails { ReflexError } {
         fail invalid("missing the goal")
     }
     words[0].clone()
+}
+
+priv fn take_budget(mut options: Map<str, str>) -> ReflexBudget fails { ReflexError } {
+    if options.remove("--max-steps") is .Some(n) { sprint_budget(n)? } else { ReflexBudget {} }
 }
 
 /// The budget for `steps` steps, in which nothing else runs out much sooner: every step may need two decisions, and so
@@ -484,11 +490,13 @@ priv fn step_part(text: str, what: str, whole: str) -> str fails { ReflexError }
 }
 
 /// Names of keys that people write in other ways.
-priv const KEY_ALIASES: [(str, str); 20] = [
+priv const KEY_ALIASES: [(str, str); 36] = [
     ("enter", "Return"), ("return", "Return"), ("esc", "Escape"), ("escape", "Escape"), ("del", "Delete"), ("delete", "Delete"),
     ("ins", "Insert"), ("insert", "Insert"), ("space", "Space"), ("tab", "Tab"), ("backspace", "BackSpace"), ("home", "Home"),
     ("end", "End"), ("pageup", "PageUp"), ("pagedown", "PageDown"), ("up", "Up"), ("down", "Down"), ("left", "Left"),
-    ("right", "Right"), ("menu", "Menu"),
+    ("right", "Right"), ("menu", "Menu"), ("arrowup", "Up"), ("arrowdown", "Down"), ("arrowleft", "Left"), ("arrowright", "Right"),
+    ("f1", "F1"), ("f2", "F2"), ("f3", "F3"), ("f4", "F4"), ("f5", "F5"), ("f6", "F6"), ("f7", "F7"), ("f8", "F8"), ("f9", "F9"),
+    ("f10", "F10"), ("f11", "F11"), ("f12", "F12"),
 ]
 
 /// Names of modifiers that people write in other ways.
@@ -503,10 +511,13 @@ priv fn parse_chord(chord: str, whole: str) -> Action fails { ReflexError } {
     if parts.contains("") {
         fail invalid("step '$whole': '${chord.trim()}' names no key")
     }
-    let last = parts[parts.len() - 1].clone()
     let mods = [alias_of(parts[i], MOD_ALIASES) ?? parts[i].clone() for i in 0..parts.len() - 1]
-    let key = alias_of(last, KEY_ALIASES) ?? alias_of(last, MOD_ALIASES) ?? if last.len() == 1 { ascii_lower(last) } else { last }
-    .Key { key, mods }
+    .Key { key: known_key(parts[parts.len() - 1]), mods }
+}
+
+/// The key that people call `name`, or `name` itself when it has no other.
+priv fn known_key(name: str) -> str {
+    alias_of(name, KEY_ALIASES) ?? alias_of(name, MOD_ALIASES) ?? if name.len() == 1 { ascii_lower(name) } else { name.clone() }
 }
 
 priv fn alias_of(name: str, aliases: [(str, str)]) -> Option<str> {

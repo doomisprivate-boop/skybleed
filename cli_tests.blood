@@ -127,6 +127,10 @@ test "cli: run takes plain steps, do takes a goal, and neither needs a target" {
         target: .Some(win7()), goal: "g", budget: ReflexBudget { max_steps: 20, max_decider_calls: 42, max_wall_ms: 75_000 },
         journal: .Some("/j"), model: .Local, escalate: .None, return_frame: .Never,
     }
+    let more = parse_cli_args(["run", "--socket", "/s", "--max-steps", "25", "click One way"])?
+    assert more is .Run { budget: ReflexBudget { max_steps: 25, max_decider_calls: 52, max_wall_ms: 93_750, max_stale_retries: 2 }, .. }
+    assert parse_cli_args(["run", "--socket", "/s", "click One way"])? is .Run { budget: ReflexBudget { max_steps: 12, max_decider_calls: 24, .. }, .. }
+    assert cli_usage().contains("run [SESSION] [--target ID] [--max-steps N]")
     // Fewer steps leave the rest of the budget as it is.
     assert sprint_budget("3")? == ReflexBudget { max_steps: 3 }
     assert parse_cli_args(["conformance", "--socket", "/s"])? == .Conformance { backend: argos_at("/s"), target: .None }
@@ -210,6 +214,8 @@ test "parse_plain_step: reads every kind of step" {
         ("key esc", press_key("Escape")),
         ("press Del", press_key("Delete")),
         ("press F5", press_key("F5")),
+        ("press alt+f4", chord("F4", ["Alt"])),
+        ("press ArrowDown", press_key("Down")),
         ("press Ctrl+Shift+P", chord("p", ["Ctrl", "Shift"])),
         ("press control + alt + delete", chord("Delete", ["Ctrl", "Alt"])),
         ("press Super", press_key("Super")),
@@ -280,7 +286,10 @@ test "cli: what is wrong is refused, not guessed" {
         ["run", "--socket", "/s", "--target", "win:7", "--steps-json", "/b", "--return-frame", "maybe"],
         ["run", "--socket", "/s", "--steps-json", "/b", "click A"],
         ["run", "--socket", "/s", "fly to A"],
-        ["run", "--socket", "/s", "--max-steps", "3", "click A"],
+        ["run", "--socket", "/s", "--max-steps", "0", "click A"],
+        ["run", "--socket", "/s", "--max-steps", "1001", "click A"],
+        ["run", "--socket", "/s", "--max-steps", "many", "click A"],
+        ["eval", "--socket", "/s", "--max-steps", "3", "--code", "1"],
         ["do", "--socket", "/s"],
         ["do", "--socket", "/s", " "],
         ["do", "--socket", "/s", "find", "flights"],

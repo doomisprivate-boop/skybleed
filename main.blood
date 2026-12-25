@@ -70,7 +70,7 @@ priv fn run_command(command: CliCommand) -> u8
                 let ask: Vec<NamedQuestion> = if ask_json is .Some(path) { load_json(path)? } else { [] }
                 print_json(desktop_look(DesktopLookRequest { target: pick_target(target)?, ask, include_image: image, model })?, 0)
             }
-            .Run { target, steps, journal, model, escalate, return_frame, .. } => {
+            .Run { target, steps, budget, journal, model, escalate, return_frame, .. } => {
                 let planned: Vec<ReflexStep> = match steps {
                     .File { path } => load_json(path)?
                     .Given { steps } => steps.clone()
@@ -78,6 +78,7 @@ priv fn run_command(command: CliCommand) -> u8
                 print_run(desktop_run(DesktopRunRequest {
                     target: pick_target(target)?,
                     steps: planned,
+                    budget,
                     default_model: model,
                     escalate_model: escalate,
                     return_frame,

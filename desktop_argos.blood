@@ -24,6 +24,10 @@ priv const MAX_DRAG_STEPS: u32 = 32
 /// within a frame. Of 64 it saw 1 without a pause, 17 at 4 ms, 32 at 8 ms and 62 at 16 ms.
 priv const PATH_STEP_MS: u64 = 16
 
+/// How much longer than the quiet time a window that drew nothing at all may take to draw first. LibreOffice Calc takes 443 ms
+/// from a batch of 113 keys to its first commit.
+priv const LATE_PAINT_GRACE_MS: u64 = 800
+
 /// A frame that was handed out, and how it was asked for.
 priv struct KeptFrame {
     raw: RawFrame
@@ -102,7 +106,7 @@ priv fn no_frames() -> std.sync.Shared<std.sync.Mutex<RecentFrames>> {
     std.sync.Shared.new_mutex(RecentFrames { windows: Map.new() })
 }
 
-/// [[Desktop.settle]] of window `win_id` since `seq`.
+/// [[Desktop.settle]] of window `win_id` since `seq`. A window that is quiet because it has not begun to draw gets more time.
 priv fn settle_window(
     recent: std.sync.Shared<std.sync.Mutex<RecentFrames>>,
     win_id: u64,
@@ -111,20 +115,36 @@ priv fn settle_window(
     timeout_ms: u64,
     ignore: Vec<Rect>,
 ) -> Settled
-    needs { ArgosTransport }
+    needs { ArgosTransport, std.sys.Clock }
     fails { ArgosClientError }
 {
     let known = recent.with_mutex(|mut r: RecentFrames| -> Option<FramePlace> { r.place(win_id, seq) })
     let place = known ?? place_of(ArgosTransport.read_frame(win_id, true)?)
-    let idle = ArgosTransport.wait_idle(win_id, quiet_ms, timeout_ms, [place.to_window(r) for r in ignore])?
+    let started_ms = monotonic_ms()
+    let masked = [place.to_window(r) for r in ignore]
+    let idle = ArgosTransport.wait_idle(win_id, quiet_ms, timeout_ms, masked)?
     let damage = ArgosTransport.damage_rects(win_id, seq)?
+    let (quiet, ignored_updates) = (idle.idle, idle.ignored_commits)
+    if quiet && damage.seq == seq && !damage.overflowed && timeout_ms > quiet_ms {
+        if ArgosTransport.wait_damage(win_id, seq, std.num.min(timeout_ms - quiet_ms, LATE_PAINT_GRACE_MS))? {
+            let left_ms = timeout_ms.saturating_sub(monotonic_ms().saturating_sub(started_ms))
+            if left_ms == 0 {
+                quiet = false
+            } else {
+                let later = ArgosTransport.wait_idle(win_id, quiet_ms, left_ms, masked)?
+                quiet = later.idle
+                ignored_updates += later.ignored_commits
+            }
+            damage = ArgosTransport.damage_rects(win_id, seq)?
+        }
+    }
     let changed = [place.to_frame(r) for r in damage.rects]
     Settled {
-        quiet: idle.idle,
+        quiet,
         token: frame_token(win_id, damage.seq),
         changed_rects: [c for c in changed if !ignore.any(|i| rect_holds(i, c))],
         damage_overflow: damage.overflowed,
-        ignored_updates: idle.ignored_commits,
+        ignored_updates,
     }
 }
 

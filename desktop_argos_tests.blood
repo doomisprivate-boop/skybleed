@@ -13,6 +13,8 @@ priv struct SessionScript {
     damage_seq: u64 = 10
     overflowed: bool = false
     idle: bool = true
+    /// How long after the wait for it begins the first damage since a `seq` comes. Without it none does.
+    paints_after_ms: Option<u64> = .None
     /// The windows are gone for everything but the list.
     closed: bool = false
     calls: Vec<str> = []
@@ -23,7 +25,7 @@ priv service ArgosSpy {
     fn take_calls() -> Vec<str>
 }
 
-priv layer ScriptedArgos(move start: SessionScript): ArgosTransport, ArgosSpy {
+priv layer ScriptedArgos(move start: SessionScript): ArgosTransport, ArgosSpy needs { std.sys.Clock } {
     let held: std.sync.Shared<std.sync.Mutex<SessionScript>> = std.sync.Shared.new_mutex(start)
 
     fn list_windows() -> Vec<ArgosWindowInfo> { held.with_mutex(|mut s: SessionScript| -> Vec<ArgosWindowInfo> { s.windows.clone() }) }
@@ -35,16 +37,29 @@ priv layer ScriptedArgos(move start: SessionScript): ArgosTransport, ArgosSpy {
             frame
         })
     }
+    fn wait_damage(win_id: u64, since_seq: u64, timeout_ms: u64) -> bool fails { ArgosClientError } {
+        let comes_after = held.with_mutex(|mut s: SessionScript| -> Option<u64> {
+            s.enter(win_id, "wait $win_id $since_seq $timeout_ms")?
+            if s.paints_after_ms is .Some(ms) && ms <= timeout_ms { s.damage_seq += 3 }
+            s.paints_after_ms
+        })
+        let took_ms = std.num.min(comes_after ?? timeout_ms, timeout_ms)
+        std.sys.Clock.sleep(std.time.Duration { ns: took_ms.to_i64() * 1_000_000 })
+        comes_after is .Some(ms) && ms <= timeout_ms
+    }
     fn wait_idle(win_id: u64, quiet_ms: u64, timeout_ms: u64, ignore_rects: Vec<Rect>) -> IdleStatus fails { ArgosClientError } {
-        held.with_mutex(|mut s: SessionScript| -> IdleStatus {
+        let status = held.with_mutex(|mut s: SessionScript| -> IdleStatus {
             s.enter(win_id, "idle $win_id $quiet_ms $timeout_ms ${std.json.encode(ignore_rects)}")?
             IdleStatus { win_id, idle: s.idle, reason: "idle", seq: s.damage_seq, ignored_commits: 3 }
         })
+        let took_ms = if status.idle { quiet_ms } else { timeout_ms }
+        std.sys.Clock.sleep(std.time.Duration { ns: took_ms.to_i64() * 1_000_000 })
+        status
     }
     fn damage_rects(win_id: u64, since_seq: u64) -> DamageSince fails { ArgosClientError } {
         held.with_mutex(|mut s: SessionScript| -> DamageSince {
             s.enter(win_id, "damage $win_id $since_seq")?
-            DamageSince { win_id, seq: s.damage_seq, overflowed: s.overflowed, rects: s.damage.clone() }
+            DamageSince { win_id, seq: s.damage_seq, overflowed: s.overflowed, rects: if s.damage_seq > since_seq { s.damage.clone() } else { [] } }
         })
     }
     // [[DesktopArgos]] sends all input as batches.
@@ -283,6 +298,51 @@ test "desktop argos: settle speaks in pixels of the frame, and leaves out what i
     }
 }
 
+test "desktop argos: a window that drew nothing yet gets more time, and then settles as usual" {
+    let drawn: Vec<Rect> = [Rect { x: 6, y: 18, width: 8, height: 4 }]
+    // Calc: quiet for 200 ms, and then its first commit 443 ms after the input.
+    let late = SessionScript { frames: [window_frame(10)], damage: drawn.clone(), paints_after_ms: .Some(243) }
+    provide { std.sys.Clock.Test, ScriptedArgos(late), DesktopArgos } {
+        let since = Desktop.capture(win7(), true)?.token
+        assert Desktop.settle(win7(), since, 200, 2500, [])? == Settled {
+            quiet: true, token: tok("argos:7:13"), changed_rects: [Rect { x: 10, y: 20, width: 8, height: 4 }], ignored_updates: 6,
+        }
+        assert ArgosSpy.take_calls()
+            == ["frame 7 true", "idle 7 200 2500 []", "damage 7 10", "wait 7 10 800", "idle 7 200 2057 []", "damage 7 10"]
+        assert std.sys.Clock.now() == 643_000_000
+    }
+    // The damage comes as the time runs out, which leaves none to see it end.
+    let last = SessionScript { frames: [window_frame(10)], damage: drawn.clone(), paints_after_ms: .Some(300) }
+    provide { std.sys.Clock.Test, ScriptedArgos(last), DesktopArgos } {
+        let since = Desktop.capture(win7(), true)?.token
+        let settled = Desktop.settle(win7(), since, 200, 500, [])?
+        assert !settled.quiet && settled.token == tok("argos:7:13") && settled.changed_rects.len() == 1 && settled.ignored_updates == 3
+        assert ArgosSpy.take_calls() == ["frame 7 true", "idle 7 200 500 []", "damage 7 10", "wait 7 10 300", "damage 7 10"]
+    }
+}
+
+test "desktop argos: only a window that is quiet and drew nothing is waited for again" {
+    provide { std.sys.Clock.Test, ScriptedArgos(SessionScript { frames: [window_frame(10)], paints_after_ms: .Some(801) }), DesktopArgos } {
+        let since = Desktop.capture(win7(), true)?.token
+        assert Desktop.settle(win7(), since, 200, 2500, [])? == Settled { quiet: true, token: since.clone(), changed_rects: [], ignored_updates: 3 }
+        assert ArgosSpy.take_calls() == ["frame 7 true", "idle 7 200 2500 []", "damage 7 10", "wait 7 10 800"]
+        assert std.sys.Clock.now() == 1_000_000_000
+    }
+    // It drew, its damage is not known, it never stood still, or there is no time left.
+    let plain = SessionScript { frames: [window_frame(10)], paints_after_ms: .Some(1) }
+    let cases: Vec<(SessionScript, u64)> = [
+        (SessionScript { damage_seq: 11, ..plain.clone() }, 2500), (SessionScript { overflowed: true, ..plain.clone() }, 2500),
+        (SessionScript { idle: false, ..plain.clone() }, 2500), (plain.clone(), 200), (plain.clone(), 100),
+    ]
+    for (script, timeout_ms) in cases {
+        provide { std.sys.Clock.Test, ScriptedArgos(script.clone()), DesktopArgos } {
+            let since = Desktop.capture(win7(), true)?.token
+            Desktop.settle(win7(), since, 200, timeout_ms, [])?
+            assert ArgosSpy.take_calls() == ["frame 7 true", "idle 7 200 $timeout_ms []", "damage 7 10"]
+        }
+    }
+}
+
 /// What a guarded press comes to that was stale at first, and what was asked after the first try.
 priv fn pressed_stale(guard: InputGuard, damage: Vec<Rect>, fresh: RawFrame) -> (InputOutcome, Vec<str>) needs { std.sys.Clock } fails { DesktopError } {
     let script = SessionScript { frames: [window_frame(10), fresh.clone()], batches: [went_stale()], damage: damage.clone(), damage_seq: 11 }
@@ -381,6 +441,15 @@ test "desktop argos: only the last 4 frames of a window are kept to compare with
             assert outcome is .Applied { .. } == compared && outcome is .Stale { .. } != compared
             assert ArgosSpy.take_calls().contains("frame 7 true") == compared
         }
+    }
+}
+
+test "desktop argos: scripts draw and type" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, ScriptedArgos(SessionScript { frames: [window_frame(10)] }), DesktopArgos, NoKey } {
+        let drawn = desktop_eval(DesktopEvalRequest { target: .None, args_json: r#"{"cx":50,"cy":50,"r":20}"#, ..eval_of(CIRCLE) })?
+        assert drawn.value_json == r#"{"n":33,"applied":1}"# && std.sys.Clock.now() == 32 * 16_000_000
+        assert ArgosSpy.take_calls().len() == 1 + 34
+        assert desktop_eval(DesktopEvalRequest { target: .None, ..eval_of(FILL) })?.events_applied == 60
     }
 }
 

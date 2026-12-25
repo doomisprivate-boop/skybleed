@@ -16,6 +16,7 @@ priv const SEND_RETRY_NS: i64 = 1_000_000
 
 // `ArgosError.rpc_code` of the errors that are an outcome here.
 priv const HUMAN_CONTROL_LOCKED: i32 = -32002
+priv const WAIT_TIMED_OUT: i32 = -32003
 priv const STALE_SEQ: i32 = -32007
 
 // Parameters and results of the daemon's methods.
@@ -48,6 +49,13 @@ priv struct WireIdleParams {
 priv struct WireDamageParams {
     win_id: u64
     since_seq: u64
+}
+
+@derive(Copy, std.Json)
+priv struct WireDamageWait {
+    win_id: u64
+    since_seq: u64
+    timeout_ms: u64
 }
 
 @derive(std.Json)
@@ -179,6 +187,9 @@ pub layer ArgosTransport.Live(move link: ArgosLink): ArgosTransport needs { std.
     fn read_frame(win_id: u64, include_popups: bool) -> RawFrame fails { ArgosClientError } {
         held.with_mutex(|mut c: ArgosClient| -> RawFrame { fetch_frame(mut c, win_id, include_popups)? })
     }
+    fn wait_damage(win_id: u64, since_seq: u64, timeout_ms: u64) -> bool fails { ArgosClientError } {
+        held.with_mutex(|mut c: ArgosClient| -> bool { await_damage(mut c, WireDamageWait { win_id, since_seq, timeout_ms })? })
+    }
     fn wait_idle(win_id: u64, quiet_ms: u64, timeout_ms: u64, ignore_rects: Vec<Rect>) -> IdleStatus fails { ArgosClientError } {
         let params = std.json.encode(WireIdleParams { win_id, quiet_ms, timeout_ms, ignore_rects: ignore_rects.clone() })
         held.with_mutex(|mut c: ArgosClient| -> IdleStatus {
@@ -282,6 +293,19 @@ priv fn fetch_frame(mut c: ArgosClient, win_id: u64, include_popups: bool) -> Ra
     let frame = load_frame(shown, link.frame_fd)?
     c.origins.insert(win_id, (shown.origin_x, shown.origin_y))
     frame
+}
+
+/// Waits until the window drew something, and returns whether it did in time.
+priv fn await_damage(mut c: ArgosClient, wait: WireDamageWait) -> bool
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { ArgosClientError }
+{
+    let reply = call_argos(mut c, "wait_damage", std.json.encode(wait), wait.timeout_ms)?
+    let .Some(e) = reply.error() else { return true }
+    if e.code != WAIT_TIMED_OUT {
+        fail rpc_error(e)
+    }
+    false
 }
 
 /// Sends pointer input whose `x` and `y` are window-local.
