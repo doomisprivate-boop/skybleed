@@ -99,13 +99,29 @@ try {
   await Bun.sleep(250);
 
   // =========================================================================
-  // ACT 1: Clean dark terminal beside LibreOffice Calc on empty niri workspace
+  // ACT 1: Pure d1-driven Calc via `skybleed run --local` on empty niri workspace
   // =========================================================================
   let act1Json: any = { ok: true };
   if (only === "all" || only === "act1") {
   const act1Procs: any[] = [];
   const sheet = dir + "/benchmark.ods";
   copyFileSync(BLANK, sheet);
+
+  // Start local LiquidAI/d1-2B CUDA sidecar on port 8712 (with d1.3-ultra escalation)
+  const sidecarLog = dir + "/sidecar.log";
+  const sidecar = track(spawn("bash", [
+    "-c",
+    `source '${SCRATCH}/skybleed-d1-2b/env.sh' && exec '${SCRATCH}/skybleed-d1-2b/.venv/bin/python' '/home/ribelo/projects/ribelo/skybleed/sidecar/sidecar.py' --port 8712 >'${sidecarLog}' 2>&1`,
+  ], { env: niriEnv, stdio: ["ignore", "ignore", "ignore"] }));
+  act1Procs.push(sidecar);
+
+  let sidecarReady = false;
+  for (let i = 0; i < 80; i++) {
+    await Bun.sleep(250);
+    const h = spawnSync("curl", ["-sf", "http://127.0.0.1:8712/health"]);
+    if (h.status === 0) { sidecarReady = true; break; }
+  }
+  if (!sidecarReady) throw new Error("Local d1-2B sidecar did not become healthy");
 
   // Spawn LibreOffice Calc first
   const calc = track(spawn(SOFFICE, [
@@ -126,34 +142,21 @@ try {
 
   // Spawn clean minimal dark terminal beside Calc; focus starts in this terminal!
   const cmdFile = dir + "/run_act1.sh";
-  const resultFile = dir + "/act1_eval.json";
+  const resultFile = dir + "/act1_run.json";
+  const errFile = dir + "/act1_run.err";
   const doneFlag = dir + "/act1.done";
-  writeFileSync(cmdFile, `#!/usr/bin/env bash
-export PS1='$ '
-clear
-printf '$ skybleed eval --backend niri --target niri:%s --file act1_calc.ts\\n' '${calcWin.id}'
-sleep 0.9
-LIQUID_API_KEY='${KEY}' '${SKY}' eval --backend niri --niri-socket '${niriEnv.NIRI_SOCKET}' --wayland-display '${niriEnv.WAYLAND_DISPLAY}' --target 'niri:${calcWin.id}' --args '{"calc_target":"niri:${calcWin.id}"}' --file '${DEMO}/act1_calc.ts' > '${resultFile}' 2>&1
-rc=$?
-echo "exit: $rc"
-cat '${resultFile}' | head -c 260
-echo ""
-touch '${doneFlag}'
-sleep 4
-`, { mode: 0o700 });
-
-  // Wait before launching terminal until recorder is ready? No — open terminal waiting on a start signal so terminal + Calc sit cleanly side-by-side!
   const goFlag = dir + "/act1.go";
   writeFileSync(cmdFile, `#!/usr/bin/env bash
+cd '${DEMO}'
 export PS1='$ '
 clear
 printf '$ '
 while [ ! -f '${goFlag}' ]; do sleep 0.05; done
-printf 'skybleed eval --backend niri --target niri:%s --file act1_calc.ts\\n' '${calcWin.id}'
-sleep 0.6
-LIQUID_API_KEY='${KEY}' '${SKY}' eval --backend niri --niri-socket '${niriEnv.NIRI_SOCKET}' --wayland-display '${niriEnv.WAYLAND_DISPLAY}' --target 'niri:${calcWin.id}' --args '{"calc_target":"niri:${calcWin.id}"}' --file '${DEMO}/act1_calc.ts' > '${resultFile}' 2> '${dir}/act1_eval.err'
+printf 'skybleed run --local --max-steps 80 --steps-json act1_steps.json\\n'
+sleep 0.35
+LIQUID_API_KEY='${KEY}' '${SKY}' run --local --backend niri --niri-socket '${niriEnv.NIRI_SOCKET}' --wayland-display '${niriEnv.WAYLAND_DISPLAY}' --target 'output:${targetOutput}' --max-steps 80 --steps-json '${DEMO}/act1_steps.json' > '${resultFile}' 2> '${errFile}'
 rc=$?
-cat '${dir}/act1_eval.err'
+tail -n 14 '${errFile}'
 touch '${doneFlag}'
 sleep 6
 `, { mode: 0o700 });
@@ -162,7 +165,7 @@ sleep 6
     "--config", "/dev/null",
     "-o", "colors.background=0c0c0f",
     "-o", "colors.foreground=d8d8e0",
-    "-o", "font=monospace:size=11",
+    "-o", "font=monospace:size=10",
     "--title", "skybleed",
     "--", "bash", cmdFile,
   ], { env: niriEnv, stdio: ["ignore", "ignore", "ignore"] }));
@@ -175,7 +178,7 @@ sleep 6
     if (termWin) break;
   }
   if (!termWin) throw new Error("Act 1 terminal did not appear");
-  // Size terminal narrower (~34%) and Calc wider (~66%) so both fit cleanly on 1920x1080 with zero scrolling
+  // Size terminal ~32% and Calc ~68% so both fit cleanly on 1920x1080 with zero wrapping
   niriAction("focus-window", "--id", String(termWin.id));
   await Bun.sleep(150);
   niriAction("set-column-width", "32%");
@@ -184,20 +187,48 @@ sleep 6
   await Bun.sleep(150);
   niriAction("set-column-width", "68%");
   await Bun.sleep(150);
-  // Put focus firmly in the terminal BEFORE starting recording so unfocused->Calc focus-wait is visibly proven!
+  // Put focus firmly in the terminal BEFORE starting recording so first d1 click visibly focuses Calc!
   niriAction("focus-window", "--id", String(termWin.id));
   await Bun.sleep(400);
+
+  // Warm up local d1-2B CUDA kernels (1-image box + 2-image noul) BEFORE recording starts (zero cold-start dead air)
+  const warmAsk = dir + "/warm.json";
+  writeFileSync(warmAsk, JSON.stringify([{ name: "w", question: { Box: { instructions: "The 'Format' menu item in the top menu bar." } } }]));
+  const warmLook = spawnSync(SKY, [
+    "look", "--local", "--image",
+    "--backend", "niri",
+    "--niri-socket", niriEnv.NIRI_SOCKET!,
+    "--wayland-display", niriEnv.WAYLAND_DISPLAY!,
+    "--target", "output:" + targetOutput,
+    "--ask-json", warmAsk,
+  ], { env: niriEnv, encoding: "utf8" });
+  try {
+    const wl = JSON.parse(warmLook.stdout);
+    if (wl?.image_png_base64) {
+      const dataUrl = "data:image/png;base64," + wl.image_png_base64;
+      await fetch("http://127.0.0.1:8712/decisions/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "d1-2B",
+          state: "A 1920x1080 desktop.",
+          images: [dataUrl, dataUrl],
+          questions: { w: { type: "noul", instructions: "Is LibreOffice Calc open on the left side of the screen?" } },
+        }),
+      });
+    }
+  } catch {}
 
   const preCalc = niriJson(["windows"]).find((w: any) => w.id === calcWin.id);
   console.log("Act 1 pre-record Calc focused:", preCalc?.is_focused, "term focused:", niriJson(["windows"]).find((w: any) => w.id === termWin.id)?.is_focused);
 
   const act1Raw = dir + "/act1-raw.mp4";
   const rec1 = startRecorder(act1Raw);
-  await Bun.sleep(600);
+  await Bun.sleep(450);
   const act1T0 = performance.now();
   writeFileSync(goFlag, "go");
 
-  for (let i = 0; i < 240; i++) {
+  for (let i = 0; i < 400; i++) {
     await Bun.sleep(150);
     try {
       readFileSync(doneFlag);
@@ -205,22 +236,30 @@ sleep 6
     } catch {}
   }
   const act1WallMs = Math.round(performance.now() - act1T0);
-  await Bun.sleep(2400); // Clean 2.4s hold on the finished Calc bar chart
+  await Bun.sleep(2200); // Clean 2.2s hold on the finished styled Calc table + bar chart
   await stopRecorder(rec1);
 
   const act1Out = readFileSync(resultFile, "utf8").trim();
-  const act1Err = readFileSync(dir + "/act1_eval.err", "utf8").trim();
+  const act1Err = readFileSync(errFile, "utf8").trim();
   let act1JsonInner: any = null;
   try { act1JsonInner = JSON.parse(act1Out); } catch {}
-  act1Json = act1JsonInner;
-  console.log("Act 1 finished in", act1WallMs + "ms, ok:", act1Json?.ok, "decisions:", act1Json?.decider_calls, "err:", act1Err);
+  const act1Ok = act1JsonInner?.status === "Done";
+  act1Json = { ...act1JsonInner, ok: act1Ok };
+  console.log(
+    "Act 1 finished in", act1WallMs + "ms, status:", act1JsonInner?.status,
+    "steps:", `${act1JsonInner?.completed_steps}/${act1JsonInner?.total_steps}`,
+    "events:", act1JsonInner?.events_applied,
+    "decisions:", act1JsonInner?.decider_calls,
+    "cost:", act1JsonInner?.total_cost_usd,
+    "\nSTDERR:\n" + act1Err
+  );
 
   const act1FinalMp4 = RAW + "/act1-niri-calc.mp4";
   const act1FinalPng = RAW + "/act1-niri-calc-final.png";
-  // Crop out top status bar (34px) and tiny outer edges at exact 16:9 -> 1920x1080 60/1 CFR
+  // Crop out top status bar (34px) and tiny outer edges at exact 16:9 -> 1920x1080 60/1 CFR SAR 1:1
   const cropRes = spawnSync("ffmpeg", [
     "-y", "-i", act1Raw,
-    "-vf", "crop=1860:1046:12:34,scale=1920:1080:flags=lanczos,fps=60",
+    "-vf", "crop=1860:1046:12:34,scale=1920:1080:flags=lanczos,setsar=1,fps=60",
     "-c:v", "libx264", "-preset", "medium", "-crf", "16",
     "-pix_fmt", "yuv420p", "-movflags", "+faststart",
     act1FinalMp4,
@@ -232,18 +271,23 @@ sleep 6
     mp4: act1FinalMp4,
     still: act1FinalPng,
     output: targetOutput,
+    decider_routing: "local LiquidAI/d1-2B (RTX 5070 Ti CUDA sidecar) -> hosted d1.3-ultra escalation",
     unfocused_start: !preCalc?.is_focused,
     wall_ms: act1WallMs,
-    ok: act1Json?.ok ?? false,
-    decider_calls: act1Json?.decider_calls ?? 0,
-    cost_usd: act1Json?.total_cost_usd ?? 0,
-    events_applied: act1Json?.events_applied ?? 0,
-    elapsed_ms: act1Json?.elapsed_ms ?? 0,
+    ok: act1Ok,
+    status: act1JsonInner?.status ?? null,
+    completed_steps: act1JsonInner?.completed_steps ?? 0,
+    total_steps: act1JsonInner?.total_steps ?? 0,
+    decider_calls: act1JsonInner?.decider_calls ?? 0,
+    cost_usd: act1JsonInner?.total_cost_usd ?? 0,
+    events_applied: act1JsonInner?.events_applied ?? 0,
+    elapsed_ms: act1JsonInner?.elapsed_ms ?? 0,
+    events_per_sec: act1JsonInner?.elapsed_ms ? Number(((act1JsonInner.events_applied / act1JsonInner.elapsed_ms) * 1000).toFixed(2)) : 0,
     stderr: act1Err,
-    error: act1Json?.error ?? null,
+    error: act1Ok ? null : (act1JsonInner?.reason ?? "unknown"),
   }, null, 2));
 
-  // Cleanly close Act 1 windows
+  // Cleanly close Act 1 windows and local d1-2B sidecar
   killAll(act1Procs);
   await Bun.sleep(600);
   for (const p of act1Procs) { try { p.kill("SIGKILL"); } catch {} }
