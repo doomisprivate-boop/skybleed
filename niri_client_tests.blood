@@ -109,6 +109,37 @@ test "niri client: a drag has a moment before each move and before its end" {
     ]
 }
 
+test "niri client: keys wait for a click to focus and for a chord to settle" {
+    let click: Vec<DeviceMove> = [.Point { x: 10.0, y: 20.0 }, .Button { code: 272, pressed: true }, .Button { code: 272, pressed: false }]
+    let erase_and_type = chord_moves("BackSpace", [])?
+    erase_and_type.append_copy([
+        .Mods { mask: 0 }, .Key { code: 35, pressed: true }, .Key { code: 35, pressed: false },
+        .Mods { mask: 0 }, .Key { code: 23, pressed: true }, .Key { code: 23, pressed: false }, .Mods { mask: 0 },
+    ])
+    let parts = device_moves([
+        .Click { x: 10.0, y: 20.0 }, .Key { key: "a", mods: ["Ctrl"] }, .Key { key: "BackSpace" }, .Type { text: "hi" },
+    ])?
+    assert parts == [
+        DevicePart { moves: click.clone() },
+        DevicePart { pause_ns: CLICK_FOCUS_NS, moves: chord_moves("a", ["Ctrl"])? },
+        DevicePart { pause_ns: CHORD_SETTLE_NS, moves: erase_and_type },
+    ]
+    let typed = device_moves([.Click { x: 10.0, y: 20.0 }, .Type { text: "hi" }])?
+    assert typed.len() == 2 && typed[1].pause_ns == CLICK_FOCUS_NS
+
+    // Nothing waits without keys after a click or a chord.
+    assert device_moves([.Click { x: 10.0, y: 20.0 }])? == [DevicePart { moves: click }]
+    let unpaced: Vec<Vec<DesktopEvent>> = [
+        [.Click { x: 1.0, y: 1.0 }, .Click { x: 2.0, y: 2.0 }, .Scroll { x: 2.0, y: 2.0, dx: 0.0, dy: 1.0 }],
+        [.Key { key: "a", mods: ["Ctrl"] }, .Move { x: 1.0, y: 1.0 }],
+        [.Key { key: "BackSpace" }, .Type { text: "hi" }, .Key { key: "Enter" }],
+    ]
+    for events in unpaced {
+        let parts = device_moves(events.clone())?
+        assert parts.len() == 1 && parts[0].pause_ns == 0
+    }
+}
+
 test "niri client: a path takes a frame for each move, or its duration, and lets go at once" {
     let points: Vec<Pt> = [Pt { x: 1.0, y: 2.0 }, Pt { x: 3.0, y: 4.0 }, Pt { x: 5.0, y: 6.0 }]
     for (duration_ms, pause_ns) in [(0u32, 16_000_000i64), (100, 50_000_000), (1, 1_000_000)] {

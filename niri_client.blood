@@ -39,6 +39,12 @@ priv const MAX_FRAME_SIDE: u32 = 65_535
 /// Between two moves of a drag.
 priv const DRAG_MOVE_NS: i64 = 4_000_000
 
+/// Between a click and the keys after it, for the focus handlers of Electron and browsers to settle.
+priv const CLICK_FOCUS_NS: i64 = 35_000_000
+
+/// Between a chord with modifiers, such as Ctrl+a, and the keys after it.
+priv const CHORD_SETTLE_NS: i64 = 10_000_000
+
 /// Pairs of the character that a key of a US keyboard gives with Shift, and the one it gives without.
 priv const SHIFTED: str = "~`!1@2#3$$4%5^6&7*8(9)0_-+={[}]|\\:;\"'<,>.?/"
 
@@ -868,13 +874,23 @@ priv struct KeyStroke {
     shift: bool = false
 }
 
-/// What the virtual devices do for `events`, in parts, for the client to see a drag or a path move. Fails when there is no
-/// key or button for something, or a path has no second point.
+/// What the virtual devices do for `events`, in parts, for the client to see a drag or a path move, and to settle
+/// after a click or a chord before more keys. Fails when there is no key or button for something, or a path has no second point.
 priv fn device_moves(events: Vec<DesktopEvent>) -> Vec<DevicePart> fails { NiriClientError } {
     let parts: Vec<DevicePart> = []
     let part: Vec<DeviceMove> = []
     let pause_ns: i64 = 0
+    let settle_ns: i64 = 0
     for event in events {
+        if settle_ns > 0 && (event is .Key { .. } || event is .Type { .. }) {
+            parts.push(DevicePart { pause_ns, moves: std.mem.take(mut part) })
+            pause_ns = settle_ns
+        }
+        settle_ns = match event {
+            .Click { .. } => CLICK_FOCUS_NS
+            .Key { mods, .. } if !mods.is_empty() => CHORD_SETTLE_NS
+            _ => 0
+        }
         match event {
             .Click { x, y, button, clicks } => {
                 let code = button_code(button)?
