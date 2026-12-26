@@ -14,8 +14,9 @@ priv const KEPT_FRAMES: u64 = 4
 /// How near to a guarded rectangle a change may not come.
 priv const GUARD_MARGIN: i64 = 16
 
-/// At most one pixel in so many may change for the change to be noise: 2%.
-priv const NOISE_DENOM: u64 = 50
+/// At most one pixel in so many may change outside the guarded rectangles for the change to be noise: a third of the frame, 33%.
+/// Side panels that play a video change far more than a clock or a spinner, and move nothing in the target.
+priv const NOISE_DENOM: u64 = 3
 
 /// The most moves that one drag is made of.
 priv const MAX_DRAG_STEPS: u32 = 32

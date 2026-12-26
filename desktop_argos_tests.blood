@@ -404,10 +404,10 @@ test "desktop argos: damage told too coarsely is compared by the pixels" {
         let on_button: Vec<Rect> = [Rect { x: 70, y: 65, width: 1, height: 1 }]
         assert pressed_stale(button_guard(on_button), all, repainted(11, [(70, 65)]))? == (pressed(), looked)
 
-        // Up to 2% may change elsewhere, which is 200 pixels.
-        let many: Vec<(u64, u64)> = [(i % 40, i / 40) for i in 0u64..200]
+        // Up to a third may change elsewhere, which is 3333 pixels.
+        let many: Vec<(u64, u64)> = [(i % 100, i / 100) for i in 0u64..3333]
         assert pressed_stale(button_guard([]), all, repainted(11, many))?.0 == pressed()
-        many.push((0, 9))
+        many.push((33, 33))
         assert pressed_stale(button_guard([]), all, repainted(11, many))?.0 == stale
         // Another shape or a frame from before the change tells nothing.
         assert pressed_stale(button_guard([]), all, RawFrame { origin_x: 0, ..window_frame(11) })?.0 == stale
@@ -421,6 +421,26 @@ test "desktop argos: damage told too coarsely is compared by the pixels" {
 /// All pixels of `r`.
 priv fn pixels_of(r: Rect) -> Vec<(u64, u64)> {
     [((r.x.to_u32() + i % r.width).to_u64(), (r.y.to_u32() + i / r.width).to_u64()) for i in 0u32..r.width * r.height]
+}
+
+test "desktop argos: a side panel that plays a video is noise, and a change in the target beside it is not" {
+    provide { std.sys.Clock.Test } {
+        let all: Vec<Rect> = [Rect { x: -4, y: -2, width: 100, height: 100 }]
+        // 13% of the frame. Its damage counts from the root surface.
+        let shown = pixels_of(Rect { x: 0, y: 0, width: 13, height: 100 })
+        let told: Vec<Rect> = [Rect { x: -4, y: -2, width: 13, height: 100 }]
+        assert pressed_stale(button_guard([]), told, repainted(11, shown))? == (pressed(), ["damage 7 10", press_call(11)])
+        assert pressed_stale(button_guard([]), all, repainted(11, shown))? == (pressed(), ["damage 7 10", "frame 7 true", press_call(11)])
+        for strict in [InputGuard.WholeTarget, InputGuard.Region { rects: [] }] {
+            assert pressed_stale(strict, told, repainted(11, shown))?.0 is .Stale { applied: 0, .. }
+        }
+        // One more pixel, on the button.
+        shown.push((70, 65))
+        told.push(Rect { x: 66, y: 63, width: 1, height: 1 })
+        for damage in [told, all] {
+            assert pressed_stale(button_guard([]), damage, repainted(11, shown))?.0 is .Stale { applied: 0, .. }
+        }
+    }
 }
 
 test "desktop argos: a caret that blinks in the target is noise, and nothing else there is" {
@@ -461,13 +481,14 @@ test "desktop argos: a caret that blinks in the target is noise, and nothing els
 test "desktop argos: a caret in the target of a small window is no part of the noise it may have" {
     let before = RawFrame { win_id: 7, width: 32, height: 32, origin_x: 0, origin_y: 0, damage_seq: 10, rgba: Vec.filled<u8>(32 * 32 * 4, 20) }
     let guarded = GuardedRegion { rects: [Rect { x: 16, y: 4, width: 14, height: 24 }], ignore: [] }
-    // 32 of 1024 pixels, where 20 are noise.
+    // 32 of 1024 pixels, where 341 are noise.
     let caret = Rect { x: 20, y: 8, width: 2, height: 16 }
-    let most = Rect { x: 2, y: 2, width: 5, height: 4 }
+    let most = Rect { x: 0, y: 0, width: 11, height: 31 }
+    let one_more = Rect { x: 11, y: 0, width: 1, height: 1 }
     let cases: Vec<(Vec<Rect>, bool)> = [
         ([caret], true), ([most], true), ([caret, most], true),
         // Too much elsewhere, even where it looks like a caret.
-        ([Rect { width: 7, height: 3, ..most }], false), ([caret, Rect { width: 7, height: 3, ..most }], false), ([Rect { x: 4, ..caret }], false),
+        ([most, one_more], false), ([caret, most, one_more], false), ([most, Rect { x: 12, ..caret }], false),
         // Few enough pixels, but in the target and no caret.
         ([Rect { width: 4, height: 4, ..caret }], false), ([caret, Rect { x: 26, y: 10, width: 1, height: 1 }], false),
     ]
