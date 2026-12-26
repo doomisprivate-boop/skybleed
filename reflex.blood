@@ -1018,7 +1018,8 @@ priv fn Run.pursue(mut run: Run, req: DesktopRunRequest, goal: str, ignore: Vec<
 }
 
 /// Takes `goal` apart into its requirements, the texts to type and the shortcuts that help, all from its words alone. A goal
-/// of fewer than two requirements is its own only one.
+/// of fewer than two requirements is its own only one. The local model cannot extract passages, so the stronger one is asked in
+/// its place, and without that the goal is not taken apart.
 priv fn Run.prepare_ledger(mut run: Run, req: DesktopRunRequest, goal: str) -> Sprint
     needs { Decider, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
@@ -1027,7 +1028,12 @@ priv fn Run.prepare_ledger(mut run: Run, req: DesktopRunRequest, goal: str) -> S
     if req.budget.max_decider_calls < LEDGER_CALLS {
         return sprint
     }
-    let model = req.default_model
+    let ledger_model: Option<ModelTier> = match req.escalate_model {
+        _ if !(req.default_model is .Local) => .Some(req.default_model)
+        .Some(m) if !(m is .Local) => .Some(m)
+        _ => .None
+    }
+    let .Some(model) = ledger_model else { return sprint }
     let state = "Goal: $goal"
     let reply = run.decide(req, DecideRequest {
         model, state: state.clone(), images: [],
@@ -1248,7 +1254,7 @@ priv fn Run.judge_with(mut run: Run, req: DesktopRunRequest, model: ModelTier, s
     fails { Halt, ReflexError }
 {
     let reply = run.decide(req, DecideRequest {
-        model, state: sprint.state(run.frame_size()?), images: [run.encoded()?], questions: sprint_questions(sprint),
+        model, state: sprint.state(run.frame_size()?), images: [run.encoded()?], questions: sprint_questions(sprint, model),
     })?
     let .Choice { choice, confidence, order, .. } = find_answer(reply, "next_action")? else { fail wrong_answer("next_action") }
     let .Choice { probs: screen, .. } = find_answer(reply, "screen_state")? else { fail wrong_answer("screen_state") }
@@ -1907,8 +1913,8 @@ priv fn condition_question(name: str, condition: str) -> NamedQuestion {
 }
 
 /// What a sprint asks about every frame, all in one decision. Each action has its own questions about its target, and those for
-/// the other actions are asked for nothing.
-priv fn sprint_questions(sprint: Sprint) -> Vec<NamedQuestion> {
+/// the other actions are asked for nothing. The local `model` cannot rank the actions, and only names the best one.
+priv fn sprint_questions(sprint: Sprint, model: ModelTier) -> Vec<NamedQuestion> {
     let (goal, active) = (sprint.goal.clone(), sprint.active())
     let actions = options_of(SPRINT_ACTIONS)
     if sprint.chord() is .Some(chord) {
@@ -1951,7 +1957,8 @@ priv fn sprint_questions(sprint: Sprint) -> Vec<NamedQuestion> {
     asked.push(NamedQuestion {
         name: "next_action",
         question: .Choice {
-            instructions: "Which single UI action is the best immediate next step for: $active", options: actions, order: true, top: .Some(3),
+            instructions: "Which single UI action is the best immediate next step for: $active", options: actions,
+            order: !(model is .Local), top: if model is .Local { .None } else { .Some(3) },
         },
     })
     for name in SPRINT_TARGETS { asked.push(box_question(name, target_instructions(name, active))) }

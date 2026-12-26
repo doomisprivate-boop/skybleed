@@ -914,17 +914,20 @@ test "desktop_do: compares frames only after a change, and only for what may be 
         judged_clauses(0.0, "click", [(0, 0.5), (1, 0.5)]),
     ]
     let end = judged_clauses(0.9, "click", [(0, 0.9), (1, 0.9)])
-    for (default_model, model) in [(ModelTier.Ultra, "d1.3"), (.Small, "d1.3"), (.Local, "d1-2B")] {
+    // The local model leaves the words of the goal, and whether it is achieved, to the stronger one.
+    let cases: Vec<(ModelTier, Option<ModelTier>, str, str, u32)> = [
+        (.Ultra, .None, "d1.3-ultra", "d1.3", 6), (.Small, .None, "d1.3", "d1.3", 6), (.Local, .Some(.Small), "d1.3", "d1-2B", 7),
+    ]
+    for (default_model, escalate_model, reader, model, calls) in cases {
         let replies = start.clone()
         replies.push(judged_clauses(0.0, "press_tab", [(0, 0.79), (1, 0.25)]))
         replies.push([noul("clause_0_done", 0.69), noul("clause_1_done", 0.1)])
-        replies.push(end.clone())
+        for _ in 0..2 { replies.push(end.clone()) }
         provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100])), ScriptedModel(replies) } {
-            let result = desktop_do(DesktopDoRequest { default_model, escalate_model: .None, ..goal_of("a and b") })?
-            assert result.status is .Done && (result.completed_steps, result.decider_calls) == (2, 6)
+            let result = desktop_do(DesktopDoRequest { default_model, escalate_model, ..goal_of("a and b") })?
+            assert result.status is .Done && (result.completed_steps, result.decider_calls) == (2, calls)
             assert asked_names(ModelSpy.asked()[4]) == "clause_0_done clause_1_done" && asked_models()[4] == model
-            // The words of the goal are left to the model that the caller asked for.
-            assert asked_models().slice(0, 2) == [default_model.slug(), default_model.slug()]
+            assert asked_models().slice(0, 2) == [reader.clone(), reader.clone()]
         }
     }
     // A step without effect leaves nothing to compare.
@@ -1083,12 +1086,53 @@ test "desktop_do: what the default model is unsure of goes to the stronger one o
     // The stronger one has the last word, and none is asked where there is none.
     let unsure = judged(0.0, "click", 0.45, .None)
     let ends: Vec<(ModelTier, Option<ModelTier>, u32)> = [
-        (.Local, .Some(.Ultra), 3), (.Local, .Some(.Local), 2), (.Local, .None, 2), (.Ultra, .Some(.Ultra), 2), (.Ultra, .Some(.Small), 2),
+        (.Local, .Some(.Ultra), 3), (.Local, .Some(.Local), 1), (.Local, .None, 1), (.Ultra, .Some(.Ultra), 2), (.Ultra, .Some(.Small), 2),
     ]
     for (default_model, escalate_model, calls) in ends {
-        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel(sprint_of([unsure.clone(), unsure.clone()])) } {
+        // A local model without a stronger one does not take the goal apart.
+        let looks: Vec<Vec<NamedAnswer>> = [unsure.clone(), unsure.clone()]
+        let replies = if calls == 1 { looks } else { sprint_of(looks) }
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel(replies) } {
             let result = desktop_do(DesktopDoRequest { escalate_model, ..goal_from(default_model) })?
             assert result.status is .LowConfidence && result.decider_calls == calls && calls_of("act").is_empty()
+        }
+    }
+}
+
+test "desktop_do: the local model is never asked for passages or a ranking" {
+    let click = judged(0.0, "click", 0.9, .None)
+    let sure = judged(0.9, "press_tab", 0.0, .None)
+    let words: Vec<NamedAnswer> = [
+        spans_of("clauses", [("a", 0.9), ("b", 0.9)]), spans_of("typed_values", []), choice_of("goal_chord", "none", 0.9),
+    ]
+    let chords: Vec<NamedAnswer> = [choice_of("chord_0", "none", 0.9), choice_of("chord_1", "none", 0.9)]
+    let open: Vec<NamedAnswer> = [noul("clause_0_done", 0.0), noul("clause_1_done", 0.0)]
+    let met: Vec<NamedAnswer> = [noul("clause_0_done", 0.99), noul("clause_1_done", 0.99)]
+    let cases: Vec<(Option<ModelTier>, Vec<Vec<NamedAnswer>>, Vec<str>)> = [
+        (.None, [click.clone(), sure.clone()], ["d1-2B", "d1-2B"]),
+        (
+            .Some(.Ultra), [words, chords, but(click, open), but(sure, met), but(sure, met)],
+            ["d1.3-ultra", "d1.3-ultra", "d1-2B", "d1-2B", "d1.3-ultra"],
+        ),
+    ]
+    for (escalate_model, replies, models) in cases {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50])), ScriptedModel(replies.clone()) } {
+            let result = desktop_do(DesktopDoRequest { default_model: .Local, escalate_model, ..goal_of("a and b") })?
+            assert result.status is .Done && result.completed_steps == 1 && asked_models() == models
+            let passages: u64 = 0
+            for asked in ModelSpy.asked() {
+                for q in asked.questions {
+                    if q.question is .Spans { .. } {
+                        assert asked.model is .Ultra
+                        passages += 1
+                    }
+                    if q.name == "next_action" {
+                        let .Choice { order, top, .. } = q.question else { fail wrong_answer(q.name) }
+                        assert (order, top) == (if asked.model is .Local { (false, Option<u32>.None) } else { (true, Option<u32>.Some(3)) })
+                    }
+                }
+            }
+            assert passages == (if escalate_model is .Some(_) { 2 } else { 0 })
         }
     }
 }
@@ -1111,7 +1155,7 @@ test "desktop_do: what the screen shows chooses the step before the model does" 
             assert result.status is .Done && [s.summary.clone() for s in result.steps] == [summary.clone()]
         }
     }
-    assert sprint_questions(Sprint { goal: "g", clauses: [Clause { text: "g" }] })[3].question is .Choice { multiple: true, options, .. }
+    assert sprint_questions(Sprint { goal: "g", clauses: [Clause { text: "g" }] }, .Ultra)[3].question is .Choice { multiple: true, options, .. }
         && options.len() == 4
 }
 
@@ -1569,7 +1613,7 @@ test "desktop_do: a target that changed first is judged again, and one that is g
 }
 
 test "sprint_questions: tells what each choice means, and when the goal is achieved" {
-    let asked = sprint_questions(Sprint { goal: "g", clauses: [Clause { text: "g", chord: .Some("ctrl+b") }] })
+    let asked = sprint_questions(Sprint { goal: "g", clauses: [Clause { text: "g", chord: .Some("ctrl+b") }] }, .Ultra)
     assert asked[0].question is .Noul { true_criteria: .Some(_), false_criteria: .Some(_), .. }
     assert asked[5].question is .Choice { options, order: true, top: .Some(3), multiple: false, .. } && !options.any(|o| o.description.is_empty())
         && std.text.join([o.name.clone() for o in options], " ")
