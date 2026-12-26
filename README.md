@@ -3,7 +3,7 @@
 [![CI](https://github.com/ribelo/skybleed/actions/workflows/ci.yml/badge.svg)](https://github.com/ribelo/skybleed/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Blood-native MCP & CLI desktop reflex runner powered by Liquid AI decision models (`d1.3-ultra` default for `do`, `d1.3` -> `d1.3-ultra` escalation for `run`/`look`/`eval`, plus optional local `LiquidAI/d1-2B` CUDA loopback sidecar) and an embedded pure-Blood [PsychoScript](https://github.com/anomalyco/psychoscript) TypeScript VM.
+Blood-native MCP & CLI desktop reflex runner powered by Liquid AI decision models (`d1.3-ultra` default for `do`, `d1.3` -> `d1.3-ultra` escalation for `run`/`eval`/`mcp`, `d1.3` default for `look` with `--model ultra`/`--local` override, plus optional local `LiquidAI/d1-2B` CUDA loopback sidecar) and an embedded pure-Blood [PsychoScript](https://github.com/anomalyco/psychoscript) TypeScript VM.
 
 Part of the pure-Blood Wayland desktop stack: [**`bwl`**](https://github.com/ribelo/bwl) (pure-Blood Wayland protocol/compositor) -> [**`argos`**](https://github.com/ribelo/argos) (headless virtual Wayland WM per agent) or **`niri`** (physical Wayland desktop via `bwl` bindings) -> **`skybleed`** (fast visual reflex executor + in-process TypeScript automation) -> **`bleed`** (planned scrollable tiling Wayland compositor).
 
@@ -17,11 +17,11 @@ Status: **experimental**. Built and tested with Blood `0.0.23` on `x86_64` Linux
   - **`DesktopArgos` (`--backend argos`):** direct `agent.sock` + `SCM_RIGHTS` memfd, atomic `expect_seq` + `input_batch`, `damage_rects` + exact pixel-diff rebase for Chromium `wl_shm`.
   - **`DesktopNiri` (`--backend niri`):** direct `$NIRI_SOCKET` JSON IPC + pure-Blood Wayland client over `bwl` (`zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1` v2 per-output `motion_absolute` with HiDPI scaling, `zwp_virtual_keyboard_manager_v1` with `bwl.MINIMAL_XKB_KEYMAP`, plus click-to-key and chord-to-key focus pacing for Electron/CEF/Chromium).
   - **`DesktopReplay`:** deterministic fault-injecting test layer + cap-keyed conformance suite (`skybleed conformance`).
-- **Pure-`d1` autonomous goal loop (`skybleed do`):** decomposes plain-English goals into clauses via `Spans`, runs batched atomic `noul` state probes + non-overlapping `choice` actions + region crop-zoom on dense UIs + 2-image post-condition latching, supports `super+d` launcher chords, and tolerates blinking carets and animated side panels (up to 33% out-of-guard damage outside the target rect).
+- **Pure-`d1` autonomous goal loop (`skybleed do`):** decomposes plain-English goals into clauses via `Spans`, runs batched atomic `noul` state probes + typed `choice` actions + region crop-zoom on dense UIs + 2-image post-condition latching, supports `super+d` launcher chords, and tolerates blinking carets and animated side panels (up to 33% out-of-guard damage outside the target rect).
 - **Speed & anti-stupidity guards:**
   - Continuous `Path` input event: 1 `Down`, N paced `Move`s (16 ms default calibrated against Chrome 60 Hz pointermove coalescing: 62/64 points delivered vs 1/64 at 0 ms), 1 `Up`.
   - Embedded PsychoScript VM (`desktop.*` + `d1.*` in frame pixels, lazy frame cache reused across consecutive `d1.*` / `desktop.pixel()` calls, `ps.Limits` instruction cap halting infinite loops, `ScriptStarted` / `ScriptEnded` JSONL journal records).
-  - Consecutive steps without intermediate `expect` / `repeat` / `at` / `drag` / `path` / `script` ground all referents in **one** multi-`box` decision call and inject atomically.
+  - Consecutive steps without intermediate `expect` / `repeat` / `wait` / `at` / `drag` / `path` / `script` ground all referents (up to 8 aimed targets / 32 steps per burst) in **one** multi-`box` decision call and inject atomically.
   - Zero-damage settle is deterministically `NoEffect`; 16-entry masked 8x8 BLAKE3 tile-hash loop ring prevents clicking dead pixels forever.
 
 ## Empirical Benchmark (`docs/phase0-eval.md`)
@@ -58,7 +58,7 @@ nix develop --accept-flake-config -c blood build --opt 3 skybleed.main -o skyble
 
 ## Quickstart (Terminal CLI & MCP)
 
-Default decider routing is hosted `d1.3-ultra` for `skybleed do` and hosted `d1.3` -> escalate to `d1.3-ultra` for `run`/`look`/`eval` (`LIQUID_API_KEY`). Add `--local` to route Tier 0 through an optional local `LiquidAI/d1-2B` loopback sidecar (`sidecar/sidecar.py`). `desktop.*`-only scripts and direct inputs need no key at all.
+Default decider routing is hosted `d1.3-ultra` for `skybleed do`, hosted `d1.3` -> escalate to `d1.3-ultra` for `run`/`eval`/`mcp`, and single-call hosted `d1.3` for `look` (override with `--model ultra` or `--local`). Add `--local` to route Tier 0 through an optional local `LiquidAI/d1-2B` loopback sidecar (`sidecar/sidecar.py`). `desktop.*`-only scripts and direct inputs need no key at all.
 
 ```sh
 # Print TypeScript declarations for embedded scripts
