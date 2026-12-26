@@ -1646,6 +1646,15 @@ test "sprint_questions: tells what each choice means, and when the goal is achie
             == "click double_click region_drag type_into press_enter press_escape press_tab scroll_down scroll_up other press_shortcut"
 }
 
+test "chord_key: presses the key of a chord with its modifier" {
+    let cases: Vec<(str, DesktopEvent)> = [
+        ("ctrl+b", .Key { key: "b", mods: ["Ctrl"] }), ("super+d", .Key { key: "d", mods: ["Super"] }), ("f5", .Key { key: "F5" }),
+    ]
+    for (chord, event) in cases {
+        assert UNIVERSAL_CHORDS.any(|c| c.0 == chord) && chord_key(chord) == event
+    }
+}
+
 test "zone_of: a step is told by the part of the frame it was in" {
     let points: Vec<(f64, f64)> = [
         (0.0, 0.0), (30.0, 19.0), (60.0, 0.0), (29.0, 20.0), (45.0, 30.0), (90.0, 39.0), (0.0, 40.0), (59.0, 60.0), (90.0, 60.0),

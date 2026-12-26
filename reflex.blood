@@ -141,7 +141,7 @@ priv const SCREEN_STATES: [(str, str); 3] = [
 ]
 
 /// The keyboard shortcuts that mean the same nearly everywhere.
-priv const UNIVERSAL_CHORDS: [(str, str); 10] = [
+priv const UNIVERSAL_CHORDS: [(str, str); 11] = [
     ("ctrl+b", "Make the selection bold."),
     ("ctrl+i", "Make the selection italic."),
     ("ctrl+u", "Underline the selection."),
@@ -151,6 +151,7 @@ priv const UNIVERSAL_CHORDS: [(str, str); 10] = [
     ("ctrl+v", "Paste."),
     ("ctrl+a", "Select all."),
     ("f5", "Reload or refresh."),
+    ("super+d", "Open the desktop application launcher."),
     ("none", "No universal shortcut directly performs this requirement."),
 ]
 
@@ -1484,9 +1485,15 @@ priv fn drag_across(area: Rect) -> DesktopEvent {
     .Drag { x1: left + inset_x, y1: top + inset_y, x2: left + width - inset_x, y2: top + height - inset_y }
 }
 
-/// The key press that `chord` names, such as ctrl+b or f5.
+/// The key press that `chord` names, such as ctrl+b, super+d or f5.
 priv fn chord_key(chord: str) -> DesktopEvent {
-    if chord.starts_with("ctrl+") { .Key { key: chord[5..].clone(), mods: ["Ctrl"] } } else { .Key { key: chord.replace("f", "F") } }
+    if chord.starts_with("ctrl+") {
+        .Key { key: chord[5..].clone(), mods: ["Ctrl"] }
+    } else if chord.starts_with("super+") {
+        .Key { key: chord[6..].clone(), mods: ["Super"] }
+    } else {
+        .Key { key: chord.replace("f", "F") }
+    }
 }
 
 /// Which of [[ZONES]] the point of `aim` is in, on a frame of `size`.
