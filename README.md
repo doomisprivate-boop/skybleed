@@ -48,6 +48,7 @@ Live blind end-to-end runs verified on real 1080p60 sessions (zero DOM/CDP, zero
 Requires Nix with flakes (pins Blood `0.0.23`) or a local Blood `0.0.23`+ toolchain:
 
 ```sh
+nix develop --accept-flake-config -c blood pkg fetch
 nix develop --accept-flake-config -c blood check
 nix develop --accept-flake-config -c blood test
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 nix develop --accept-flake-config -c blood test
