@@ -16,6 +16,9 @@ pub enum Action {
     Scroll { dx: f64 = 0.0, dy: f64 = 0.0 }
     Type { text: str, redact: bool = false }
     Key { key: str, mods: Vec<str> = [] }
+    /// Waits for the target to change and settle (up to `timeout_ms`) without sending input.
+    /// Pair with `expect` or `repeat` to wait deterministically for async page navigations or XHR results.
+    Wait { timeout_ms: u64 = 2500 }
     /// Mode A2: pinned PsychoScript step inside a `desktop_run` burst.
     Script { name: str = "<step>", code: str = "", path: Option<str> = .None, args_json: str = "{}" }
 }

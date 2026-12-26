@@ -37,6 +37,7 @@ pub fn cli_usage() -> str {
       scroll down|up|left|right [N] [on WHAT]
       drag WHAT to WHAT, where each may also be a point X,Y in pixels of the window
       script FILE [ARGS], where ARGS is JSON
+      wait [MS], which gives the window up to MS milliseconds, or else 2500, to change and stand still
     and may end in " | expect QUESTION", which is asked once the step is taken. WHAT tells how the thing looks. Quotes
     around TEXT or WHAT keep words such as into and to from being taken for the step's own.
 
@@ -465,8 +466,9 @@ pub fn parse_plain_step(raw: str) -> ReflexStep fails { ReflexError } {
         "scroll" => parse_scroll(rest, whole)?
         "drag" => parse_drag(rest, whole)?
         "script" => ReflexStep { action: parse_script(rest, whole)? }
+        "wait" => ReflexStep { action: parse_wait(rest, whole)? }
         _ => fail invalid(
-            "step '$whole': unknown action '$verb', expected click, double-click, right-click, middle-click, move, type, press, scroll, drag or script",
+            "step '$whole': unknown action '$verb', expected click, double-click, right-click, middle-click, move, type, press, scroll, drag, script or wait",
         )
     }
     step.expect = expect
@@ -584,6 +586,19 @@ priv fn parse_script(rest: str, whole: str) -> Action fails { ReflexError } {
     let given = bare[end..bare.len()].trim()
     let args_json = json_args(if given.is_empty() { "{}" } else { given }) catch { e => fail invalid("step '$whole': ${error_text(e)}") }
     .Script { path: .Some(step_part(bare[0..end], "file of the script", whole)?), args_json }
+}
+
+/// Reads the milliseconds to wait at most, which may be left out.
+priv fn parse_wait(rest: str, whole: str) -> Action fails { ReflexError } {
+    if rest.is_empty() {
+        return .Wait {}
+    }
+    let refused = invalid("step '$whole': '$rest' is not how many milliseconds to wait")
+    let timeout_ms = std.num.parse_u64(rest) catch { _ => fail refused }
+    if timeout_ms == 0 {
+        fail refused
+    }
+    .Wait { timeout_ms }
 }
 
 /// The two numbers in `X,Y`.

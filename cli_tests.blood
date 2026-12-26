@@ -236,6 +236,10 @@ test "parse_plain_step: reads every kind of step" {
         (r#"script '/my dir/a.ts' {"n": 30} | expect Full?"#, ReflexStep {
             action: .Script { path: .Some("/my dir/a.ts"), args_json: r#"{"n": 30}"# }, expect: .Some("Full?"),
         }),
+        ("wait", ReflexStep { action: .Wait { timeout_ms: 2500 } }),
+        ("Wait 800", ReflexStep { action: .Wait { timeout_ms: 800 } }),
+        ("wait | expect Is it there?", ReflexStep { action: .Wait { timeout_ms: 2500 }, expect: .Some("Is it there?") }),
+        ("wait 800 | expect Is it there?", ReflexStep { action: .Wait { timeout_ms: 800 }, expect: .Some("Is it there?") }),
         ("click Save | expect Is it saved?", ReflexStep { expect: .Some("Is it saved?"), ..click_on("Save") }),
         ("type 'a | expect b' | expect 'Is it there?'", ReflexStep { expect: .Some("Is it there?"), ..type_into("", "a | expect b") }),
         ("press Enter | EXPECT Done?", ReflexStep { expect: .Some("Done?"), ..press_key("Return") }),
@@ -248,7 +252,7 @@ test "parse_plain_step: refuses what is no step, and names it" {
         "", " ", "click", "click ''", "fly to A", "type", "type ''", "type  into A", "press", "press Ctrl+", "press +", "press a++b",
         "scroll", "scroll sideways", "scroll down far", "scroll down 0", "scroll down -5", "scroll down 5 The list", "scroll down on",
         "scroll down inf", "drag A", "drag A to", "drag to B", "drag '' to B", "drag 'A to B'", "click A | expect ''", "script", "script ''",
-        "script /a.ts {", "script /a b",
+        "script /a.ts {", "script /a b", "wait 0", "wait -5", "wait 1.5", "wait 800 ms", "wait for it", "wait 99999999999999999999",
     ] {
         let read = try parse_plain_step(raw)
         assert read is .Err(.InvalidInput { .. })

@@ -53,6 +53,8 @@ priv fn type_into(referent: str, text: str) -> ReflexStep { ReflexStep { referen
 
 priv fn press_key(key: str) -> ReflexStep { ReflexStep { action: .Key { key: key.clone() } } }
 
+priv fn wait_for(timeout_ms: u64) -> ReflexStep { ReflexStep { action: .Wait { timeout_ms } } }
+
 priv fn run_of(steps: Vec<ReflexStep>) -> DesktopRunRequest { DesktopRunRequest { target: editor(), steps: steps.clone() } }
 
 priv fn asked_names(req: DecideRequest) -> str { std.text.join([q.name.clone() for q in req.questions], " ") }
@@ -217,6 +219,8 @@ test "burst_end: a check ends a burst, and repeated and direct steps go alone" {
         ([plain.clone(), repeated.clone(), plain.clone()], 1, 2),
         ([plain.clone(), direct.clone()], 0, 1),
         ([direct.clone(), plain.clone()], 0, 1),
+        ([plain.clone(), wait_for(800), plain.clone()], 0, 1),
+        ([plain.clone(), wait_for(800), plain.clone()], 1, 2),
     ]
     for (steps, start, end) in cases { assert burst_end(steps, start, steps.len()) == end }
     assert burst_end([plain.clone(), drag_from("A.", "B."), plain.clone()], 0, 3) == 1
@@ -359,6 +363,76 @@ test "desktop_run: repeat goes on until its condition holds, for at most max rou
             assert desktop_run(run_of([both.clone()]))?.status == status
         }
     }
+}
+
+test "desktop_run: a wait settles without input or a model, and an unchanged target is no failure" {
+    let steps: Vec<ReflexStep> = [wait_for(800), ReflexStep { action: .Wait {}, step_id: "w" }]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        let result = desktop_run(DesktopRunRequest { journal_path: .Some("/j"), ..run_of(steps) })?
+        assert result.status is .Done && (result.completed_steps, result.events_applied, result.decider_calls) == (2, 0, 0)
+        assert result.input_committed is .None && [s.events_applied for s in result.steps] == [0, 0]
+        assert [s.summary.clone() for s in result.steps] == ["wait up to 800 ms", "wait up to 2500 ms"]
+        assert ReplaySpy.snapshot().calls == [
+            "capture editor true", "settle editor @f0 200 800 []", "capture editor true",
+            "settle editor @f0 200 2500 []", "capture editor true",
+        ]
+        assert [r.event is .SettledObserved { .. } for r in read_journal("/j")?] == [false, false, true, false, true, false, false]
+    }
+    // Neither is a target that goes back and forth a loop.
+    let same = ReflexStep { step_id: "w", ..wait_for(800) }
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 0, 50, 0])), ScriptedModel([]) } {
+        assert desktop_run(run_of([same.clone(), same.clone(), same.clone(), same]))?.status is .Done
+    }
+    // What comes after it goes by the frame that it left, and it waits no longer than the run may take.
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100])), ScriptedModel([[found(1, 0.9)]]) } {
+        let result = desktop_run(DesktopRunRequest { budget: ReflexBudget { max_wall_ms: 500 }, ..run_of([wait_for(800), click_on("A.")]) })?
+        assert result.status is .Done && calls_of("settle")[0] == "settle editor @f0 200 500 []"
+        assert calls_of("act")[0].contains("@f1 ") && calls_of("capture").len() == 3
+    }
+}
+
+test "desktop_run: a wait goes on over rounds without a change until the page is there" {
+    let spinner: Vec<Rect> = [Rect { x: 1, y: 2, width: 3, height: 4 }]
+    let step = ReflexStep { repeat: .Some(RepeatSpec { until: "Are the results listed?", max: 3 }), ignore_rects: spinner, ..wait_for(800) }
+    let no: Vec<NamedAnswer> = [noul("until", 0.1)]
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 0, 0, 200]))
+        ScriptedModel([no.clone(), no.clone(), [noul("until", 0.9)]])
+    } {
+        let result = desktop_run(run_of([step.clone()]))?
+        assert result.status is .Done && (result.completed_steps, result.events_applied, result.decider_calls) == (1, 0, 3)
+        assert result.steps.len() == 1 && result.steps[0].postcond_prob == .Some(0.9) && result.last_token == .Some(tok("f3"))
+        assert calls_of("act").is_empty() && calls_of("capture").len() == 4
+        let masked = std.json.encode(step.ignore_rects)
+        assert calls_of("settle") == ["settle editor @f$i 200 800 $masked" for i in 0..3]
+        let asked = ModelSpy.asked()
+        assert [a.images[0] == a.images[1] for a in asked] == [true, true, false]
+    }
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([no.clone(), no.clone(), no.clone()])
+    } {
+        let result = desktop_run(run_of([step.clone()]))?
+        assert result.status is .BudgetExhausted && (result.completed_steps, result.stopped_at) == (0, .Some(0))
+        assert result.decider_calls == 3 && result.reason.contains("does not hold after 3 rounds")
+    }
+    // Without a decision left there is nothing to wait for.
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([no.clone()]) } {
+        let result = desktop_run(DesktopRunRequest { budget: ReflexBudget { max_decider_calls: 1 }, ..run_of([step.clone()]) })?
+        assert result.status is .BudgetExhausted && result.decider_calls == 1 && calls_of("settle").len() == 1
+    }
+}
+
+test "desktop_run: what a wait expects is verified once it is over" {
+    let step = ReflexStep { expect: .Some("Is it there?"), ..wait_for(800) }
+    for (shown, status) in [(0.9f64, RunStopStatus.Done), (0.1, .NoEffect)] {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([[noul("postcond", shown)]]) } {
+            let result = desktop_run(run_of([step.clone()]))?
+            assert result.status == status && result.decider_calls == 1 && result.steps[0].postcond_prob == .Some(shown)
+        }
+    }
+    let middle: (f64, f64) = (0.0, 0.0)
+    let events: Vec<DesktopEvent> = []
+    assert (try push_events(mut events, .Wait {}, .None, .None, middle)) == .Err(.InvalidInput { detail: "a wait is no input" })
 }
 
 test "desktop_run: the same named step with the same effect is a loop, also over several steps" {
@@ -509,6 +583,9 @@ test "desktop_run: steps that nobody could take are refused before anything happ
         [ReflexStep { action: .Script { code: "1", path: .Some("/a.ts") } }],
         [ReflexStep { action: .Script { code: "1", args_json: "{" } }],
         [ReflexStep { action: .Script { code: "1" }, ..click_on("A.") }],
+        [wait_for(0)],
+        [ReflexStep { referent: "The page.", ..wait_for(800) }],
+        [ReflexStep { at: .Some(point.clone()), ..wait_for(800) }],
         [press_key("a"), ReflexStep { expect: .Some(" "), ..press_key("a") }],
         [ReflexStep { repeat: .Some(RepeatSpec { until: "" }), ..press_key("a") }],
         [ReflexStep { repeat: .Some(RepeatSpec { until: "x", max: 0 }), ..press_key("a") }],

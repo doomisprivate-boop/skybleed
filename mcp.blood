@@ -56,6 +56,7 @@ priv struct McpStep {
     steps: Option<u32> = .None
     points: Vec<Pt> = []
     duration_ms: Option<u32> = .None
+    timeout_ms: Option<u64> = .None
     name: Option<str> = .None
     code: Option<str> = .None
     path: Option<str> = .None
@@ -122,7 +123,7 @@ priv const LOOK_SCHEMA: str = r#"{"type":"object","properties":{
 priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
 "target":{"type":"string","description":"A target ID from desktop_targets, such as win:1."},
 "steps":{"type":"array","minItems":1,"items":{"type":"object","properties":{
-"action":{"type":"string","enum":["click","double-click","drag","path","move","scroll","type","key","script"]},
+"action":{"type":"string","enum":["click","double-click","drag","path","move","scroll","type","key","script","wait"],"description":"wait sends no input: it gives the window time to change and stand still, such as while a page loads. That nothing changed is no failure. With repeat it waits until something is visible."},
 "referent":{"type":"string","description":"What to act on, as it looks: The blue 'Save' button at the top right. Of drag: what to take hold of. Leave out for type and key into what has the focus, and for scroll in the middle of the window."},
 "at":{"type":"object","properties":{"token":{"type":"string","description":"token.opaque of the frame that x and y are pixels of."},"x":{"type":"number"},"y":{"type":"number"}},"required":["token","x","y"],"additionalProperties":false,"description":"An exact point instead of a referent. Needs no model."},
 "text":{"type":"string","description":"Text of type. It is added at the caret. With a referent, that is clicked first."},
@@ -132,6 +133,7 @@ priv const RUN_SCHEMA: str = r#"{"type":"object","properties":{
 "dx":{"type":"number"},"dy":{"type":"number","description":"Of scroll. Positive is down."},
 "points":{"type":"array","minItems":2,"items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"],"additionalProperties":false},"description":"Of path: one stroke with the button held through these frame pixels. Needs no model."},
 "duration_ms":{"type":"integer","minimum":0,"default":0,"description":"Of path: how long the stroke takes. 0 is 16 ms a move, which Chrome draws whole."},
+"timeout_ms":{"type":"integer","minimum":1,"default":2500,"description":"Of wait: the longest that one round of it takes."},
 "code":{"type":"string","description":"Of script: TypeScript, with what desktop_eval gives it."},
 "path":{"type":"string","description":"Of script: the file that the code is in, instead of code."},
 "args":{"description":"Of script: any JSON, which is args in the script."},
@@ -372,7 +374,11 @@ priv fn build_action(s: McpStep) -> Action fails { ReflexError } {
     if kind != "script" && (s.name is .Some(_) || s.code is .Some(_) || s.path is .Some(_) || s.args is .Some(_)) {
         fail invalid("'$kind' takes no name, code, path and args")
     }
+    if kind != "wait" && s.timeout_ms is .Some(_) {
+        fail invalid("'$kind' takes no timeout_ms")
+    }
     match kind {
+        "wait" => .Wait { timeout_ms: s.timeout_ms ?? 2500 }
         "path" => .Path { points: s.points.clone(), button: s.button.clone() ?? "left", duration_ms: s.duration_ms ?? 0 }
         "script" => .Script {
             name: s.name.clone() ?? "<step>", code: s.code.clone() ?? "", path: s.path.clone(),
@@ -387,7 +393,7 @@ priv fn build_action(s: McpStep) -> Action fails { ReflexError } {
         "scroll" => .Scroll { dx: s.dx ?? 0.0, dy: s.dy ?? 0.0 }
         "type" => .Type { text: s.text.clone() ?? "", redact: s.redact }
         "key" => .Key { key: s.key.clone() ?? "", mods: s.mods.clone() }
-        _ => fail invalid("unknown action '$kind', expected click, double-click, drag, path, move, scroll, type, key or script")
+        _ => fail invalid("unknown action '$kind', expected click, double-click, drag, path, move, scroll, type, key, script or wait")
     }
 }
 

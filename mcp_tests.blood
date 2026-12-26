@@ -134,6 +134,10 @@ test "mcp: every action has its own parts" {
         }),
         (r#"{"action":"script","name":"n","code":"1","args":{"a":[1]}}"#, ReflexStep { action: .Script { name: "n", code: "1", args_json: r#"{"a":[1]}"# } }),
         (r#"{"action":"script","path":"/a.ts"}"#, ReflexStep { action: .Script { path: .Some("/a.ts") } }),
+        (r#"{"action":"wait"}"#, ReflexStep { action: .Wait { timeout_ms: 2500 } }),
+        (r#"{"action":"wait","timeout_ms":800,"repeat":{"until":"x"}}"#, ReflexStep {
+            action: .Wait { timeout_ms: 800 }, repeat: .Some(RepeatSpec { until: "x", max: 8 }),
+        }),
     ]
     for (args, step) in cases { assert build_step(decode_args(args)?)? == step }
     for args in [
@@ -142,9 +146,24 @@ test "mcp: every action has its own parts" {
         r#"{"action":"click","redact":true}"#, r#"{"action":"click","to_referent":"B."}"#, r#"{"action":"move","steps":3}"#,
         r#"{"action":"drag","clicks":2}"#, r#"{"action":"click","points":[{"x":1,"y":2}]}"#, r#"{"action":"drag","duration_ms":2}"#,
         r#"{"action":"click","code":"1"}"#, r#"{"action":"path","args":1}"#, r#"{"action":"script","text":"1"}"#,
+        r#"{"action":"click","timeout_ms":5}"#, r#"{"action":"wait","duration_ms":5}"#,
     ] {
         assert (try build_step(decode_args(args)?)) is .Err(.InvalidInput { .. })
     }
+}
+
+test "mcp: run takes a wait, whose page did not change, without a model" {
+    let args = r#"{"target":"editor","steps":[{"action":"wait"},{"action":"wait","timeout_ms":800}]}"#
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([]) } {
+        let answer = call_tool(McpSetup {}, "desktop_run", args)?
+        assert answer.contains(r#""status":"Done","completed_steps":2,"total_steps":2"#) && ModelSpy.asked().is_empty()
+        assert calls_of("settle") == ["settle editor @f0 200 2500 []", "settle editor @f0 200 800 []"]
+    }
+}
+
+test "mcp: the schema of run offers wait and its timeout" {
+    let schema = std.json.Value.parse(RUN_SCHEMA)?.encode()
+    assert schema.contains(r#""script","wait"]"#) && schema.contains(r#""timeout_ms":{"#)
 }
 
 test "mcp: bad arguments and failures are results the client can read" {

@@ -261,6 +261,8 @@ priv fn check_steps(steps: Vec<ReflexStep>) fails { ReflexError } {
             .Script { code, path: .None, .. } if code.trim().is_empty() => "a script needs either a 'code' or a 'path'"
             .Script { code, path: .Some(path), .. } if !code.is_empty() || path.is_empty() => "a script needs either a 'code' or a 'path'"
             .Script { .. } if aimed => "a script finds its targets itself, so it takes no 'referent' and no 'at'"
+            .Wait { .. } if aimed => "a wait acts on nothing, so it takes no 'referent' and no 'at'"
+            .Wait { timeout_ms: 0 } => "a wait needs a 'timeout_ms' of at least 1"
             .Scroll { dx, dy } if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) => {
                 "a scroll needs a finite dx or dy other than 0"
             }
@@ -333,14 +335,14 @@ priv fn Run.take_repeated(mut run: Run, req: DesktopRunRequest, repeat: RepeatSp
 }
 
 /// The end of the burst that begins at `start`: a step that is verified ends it, and one that is repeated, drags, draws a
-/// path, runs a script or aims at a point of an earlier frame goes alone.
+/// path, runs a script, waits or aims at a point of an earlier frame goes alone.
 priv fn burst_end(steps: Vec<ReflexStep>, start: u64, limit: u64) -> u64 {
     let end = start
     let aimed: u64 = 0
     while end < limit && end - start < MAX_BURST {
         let step = steps[end]
         let alone = step.repeat is .Some(_) || step.at is .Some(_)
-            || step.action is .Drag { .. } | .Path { .. } | .Script { .. }
+            || step.action is .Drag { .. } | .Path { .. } | .Script { .. } | .Wait { .. }
         if !step.referent.is_empty() { aimed += 1 }
         if end > start && (alone || aimed > MAX_AIMED) {
             return end
@@ -361,6 +363,10 @@ priv fn Run.take_burst(mut run: Run, req: DesktopRunRequest, end: u64, round: u3
 {
     if req.steps[run.at].action is .Script { .. } {
         run.take_script(req)?
+        return
+    }
+    if req.steps[run.at].action is .Wait { timeout_ms } {
+        run.take_wait(req, timeout_ms)?
         return
     }
     run.committed = .None
@@ -453,7 +459,7 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
     let .Some(frame) = run.frame else { fail .Encode { detail: "no frame from before the script" } }
     let basis = frame.token.clone()
     if !run.current || checked {
-        let (old, before_png) = run.observe(req, basis, step.ignore_rects)?
+        let (old, before_png) = run.observe(req, basis, req.idle_timeout_ms, step.ignore_rects)?
         if checked {
             let first = before_png ?? png_of(old)?
             let burst = Burst { start: run.at, end: run.at + 1, aims: [.None], basis }
@@ -462,6 +468,40 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
         }
     }
     run.at += 1
+}
+
+/// Gives the target up to `timeout_ms` to change and stand still, without any input. That nothing changed is no failure,
+/// since what is waited for may take another round to come.
+priv fn Run.take_wait(mut run: Run, req: DesktopRunRequest, timeout_ms: u64)
+    needs { Desktop, Decider, std.sys.Clock, std.sys.Fs }
+    fails { Halt, ReflexError }
+{
+    let step = req.steps[run.at].clone()
+    let what = describe_step(step)
+    let checked = step.expect is .Some(_) || step.repeat is .Some(_)
+    run.committed = .None
+    run.check_time(req)?
+    if checked {
+        // What could not be verified is not worth the wait.
+        run.check_calls(req)?
+    }
+    if !run.current {
+        run.capture(req, step.ignore_rects)?
+    }
+    let .Some(frame) = run.frame else { fail .Encode { detail: "no frame from before the wait" } }
+    let basis = frame.token.clone()
+    let spent_ms = monotonic_ms().saturating_sub(run.started_ms)
+    let longest_ms = std.num.min(timeout_ms, req.budget.max_wall_ms.saturating_sub(spent_ms))
+    let (old, before_png) = run.observe(req, basis, longest_ms, step.ignore_rects)?
+    run.credit_step(run.at, step.step_id, 0, what)
+    run.clock_steps(run.at)
+    if !checked {
+        run.at += 1
+        return
+    }
+    let first = before_png ?? png_of(old)?
+    let burst = Burst { start: run.at, end: run.at + 1, aims: [.None], basis }
+    run.verify(req, burst, step, .None, first, what)?
 }
 
 /// Reads the script in the file at `path`.
@@ -486,7 +526,7 @@ priv fn Run.see_effect(
     needs { Desktop, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
 {
-    let (old, before_png) = run.observe(req, now, ignore)?
+    let (old, before_png) = run.observe(req, now, req.idle_timeout_ms, ignore)?
     let pre_tile_hash = masked_tile_hash(old, ignore)
     let post_tile_hash = run.tile_hash(ignore)?
     if pre_tile_hash == post_tile_hash && run.changed_rects.is_empty() && !run.overflowed {
@@ -499,13 +539,19 @@ priv fn Run.see_effect(
     (move old, move before_png)
 }
 
-/// Waits until the target stands still after `now`, and makes that the latest frame. Returns the frame from before it, and
-/// that encoded if it was.
-priv fn Run.observe(mut run: Run, req: DesktopRunRequest, now: FrameToken, ignore: Vec<Rect>) -> (DesktopFrame, Option<ImageBlob>)
+/// Waits up to `timeout_ms` until the target stands still after `now`, and makes that the latest frame. Returns the frame
+/// from before it, and that encoded if it was.
+priv fn Run.observe(
+    mut run: Run,
+    req: DesktopRunRequest,
+    now: FrameToken,
+    timeout_ms: u64,
+    ignore: Vec<Rect>,
+) -> (DesktopFrame, Option<ImageBlob>)
     needs { Desktop, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
-    let settled = Desktop.settle(req.target, now, req.quiet_ms, req.idle_timeout_ms, ignore) catch { e => fail .Desktop { err: e } }
+    let settled = Desktop.settle(req.target, now, req.quiet_ms, timeout_ms, ignore) catch { e => fail .Desktop { err: e } }
     run.note(.SettledObserved {
         run_id: run.run_id.clone(), step_index: run.at.to_u32(), quiet: settled.quiet, token: settled.token.clone(),
         changed_rects: settled.changed_rects.clone(), damage_overflow: settled.damage_overflow,
@@ -1193,6 +1239,7 @@ priv fn push_events(mut events: Vec<DesktopEvent>, action: Action, aim: Option<A
             events.push(.Path { points: points.clone(), button: button.clone(), duration_ms })
         }
         (.Script { .. }, _) => fail .InvalidInput { detail: "a script is no input" }
+        (.Wait { .. }, _) => fail .InvalidInput { detail: "a wait is no input" }
         (.Click { button, clicks }, .Some(a)) => events.push(.Click { x: a.x, y: a.y, button: button.clone(), clicks })
         (.DoubleClick { button }, .Some(a)) => events.push(.Click { x: a.x, y: a.y, button: button.clone(), clicks: 2 })
         (.Move, .Some(a)) => events.push(.Move { x: a.x, y: a.y })
@@ -1224,6 +1271,7 @@ priv fn describe_step(step: ReflexStep) -> str {
         .Drag { button, .. } => "$button drag"
         .Path { points, button, .. } => "$button stroke through ${points.len()} points"
         .Script { name, path, .. } => "run the script ${if name == "<step>" { path ?? name } else { name }}"
+        .Wait { timeout_ms } => "wait up to $timeout_ms ms"
         .Move => "move the pointer"
         .Scroll { dx, dy } => "scroll by $dx, $dy"
         .Type { redact: true, .. } => "type a secret"
