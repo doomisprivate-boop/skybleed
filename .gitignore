@@ -1,5 +1,7 @@
 .blood/
 result
+result-*
+skybleed
 *.mp4
 *.png
 *.jpg
