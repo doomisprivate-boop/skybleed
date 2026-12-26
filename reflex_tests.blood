@@ -719,14 +719,39 @@ test "desktop_run: what a script is to achieve is verified, and its decisions co
     }
 }
 
-/// What the model makes of a frame in a sprint. Its target is the middle, as in [[found]].
+/// What the model makes of a frame in a sprint. The target of `action` is the middle, as in [[found]], and a drag ends in the
+/// [[corner]]. What the action has no use for is not there.
 priv fn judged(goal_done: f64, action: str, confidence: f64, text: Option<str>) -> Vec<NamedAnswer> {
+    let middle = found(0, confidence).answer
+    let none = absent(0).answer
+    let clicks = action is "click" | "double_click"
+    let types = action == "type_into"
+    let drags = action == "drag"
+    let kind = if types { "text_input" } else if drags { "cell_or_item" } else { "submit_or_search" }
     [
         noul("goal_done", goal_done),
-        NamedAnswer { name: "next_action", answer: .Choice { choice: action.clone(), confidence: 0.9, probs: [] } },
-        NamedAnswer { name: "next_target", answer: found(0, confidence).answer.clone() },
+        choice_of("next_action", action, 0.9),
+        NamedAnswer { name: "click_target", answer: if clicks { middle.clone() } else { none.clone() } },
+        NamedAnswer { name: "type_target", answer: if types { middle.clone() } else { none.clone() } },
         NamedAnswer { name: "type_text", answer: .Text { text: text.clone(), found: 0.9 } },
+        NamedAnswer { name: "drag_from", answer: if drags { middle.clone() } else { none.clone() } },
+        NamedAnswer { name: "drag_to", answer: if drags { corner("", confidence).answer.clone() } else { none.clone() } },
+        choice_of("target_kind", kind, 0.9),
     ]
+}
+
+priv fn choice_of(name: str, choice: str, confidence: f64) -> NamedAnswer {
+    NamedAnswer { name: name.clone(), answer: .Choice { choice: choice.clone(), confidence, probs: [] } }
+}
+
+/// `answers` with `other` for the answer of its name.
+priv fn but(answers: Vec<NamedAnswer>, other: NamedAnswer) -> Vec<NamedAnswer> {
+    [if a.name == other.name { other.clone() } else { a.clone() } for a in answers]
+}
+
+/// The input that replaces what the field in the middle holds with `text`.
+priv fn retyped(text: str) -> Vec<DesktopEvent> {
+    [middle_click(), .Key { key: "a", mods: ["Ctrl"] }, .Key { key: "BackSpace" }, .Type { text: text.clone() }]
 }
 
 priv fn goal_of(goal: str) -> DesktopDoRequest { DesktopDoRequest { target: editor(), goal: goal.clone() } }
@@ -736,29 +761,31 @@ priv fn asked_models() -> Vec<str> needs { ModelSpy } { [a.model.slug() for a in
 test "desktop_do: takes one step after another until the goal is achieved" {
     let replies: Vec<Vec<NamedAnswer>> = [
         judged(0.05, "click", 0.91, .None), judged(0.1, "type_into", 0.88, .Some("Warsaw")), judged(0.2, "press_enter", 0.0, .None),
-        judged(0.93, "stuck", 0.0, .None),
+        judged(0.93, "done", 0.0, .None),
     ]
     provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100, 150])), ScriptedModel(replies) } {
         let ignore: Vec<Rect> = [Rect { x: 0, y: 0, width: 1, height: 1 }]
         let result = desktop_do(DesktopDoRequest { journal_path: .Some("/j"), ignore_rects: ignore.clone(), ..goal_of("Fly from Warsaw") })?
         assert result.status is .Done && result.stopped_at is .None && result.input_committed is .All
-        assert (result.completed_steps, result.total_steps, result.events_applied, result.decider_calls) == (3, 3, 4, 4)
+        assert (result.completed_steps, result.total_steps, result.events_applied, result.decider_calls) == (3, 3, 6, 4)
         assert [s.summary.clone() for s in result.steps]
-            == ["click (16, 8) conf=0.91", "type_into 'Warsaw' (16, 8) conf=0.88", "press_enter"]
+            == ["click submit_or_search at center conf=0.91", "type_into 'Warsaw' -> text_input at center conf=0.88", "press_enter"]
         assert [(s.index, s.step_id.clone(), s.events_applied, s.postcond_prob) for s in result.steps]
-            == [(0, "do-0", 1, Option<f64>.Some(0.05)), (1, "do-1", 2, .Some(0.1)), (2, "do-2", 1, .Some(0.2))]
+            == [(0, "do-0", 1, Option<f64>.Some(0.05)), (1, "do-1", 4, .Some(0.1)), (2, "do-2", 1, .Some(0.2))]
         let guard = InputGuard.Region { rects: [MIDDLE], ignore }
         assert calls_of("act") == [
-            act_call("f0", [middle_click()], guard), act_call("f1", [middle_click(), .Type { text: "Warsaw" }], guard),
+            act_call("f0", [middle_click()], guard), act_call("f1", retyped("Warsaw"), guard),
             act_call("f2", [.Key { key: "Return" }], .None),
         ]
         assert calls_of("capture").len() == 4 && calls_of("settle")[0].contains(" 250 3000 ")
 
         let asked = ModelSpy.asked()
-        assert asked_names(asked[0]) == "goal_done next_action next_target type_text" && asked[0].images.len() == 1
+        assert asked_names(asked[0]) == "goal_done next_action click_target type_target type_text drag_from drag_to target_kind"
+        assert [a.images.len() for a in asked] == [1, 1, 1, 1]
         assert asked[0].state == "A 32x16 application window. Goal: Fly from Warsaw. No step is completed yet."
-        assert asked[3].state.contains("Completed steps so far: 1) click (16, 8); 2) type_into 'Warsaw' (16, 8); 3) press_enter.")
-        for q in asked[0].questions.slice(0, 3) { assert "$q".contains("Fly from Warsaw") }
+        assert asked[1].state.ends_with("Goal: Fly from Warsaw. Completed steps so far: 1) click submit_or_search at center (changed).")
+        assert asked[3].state == "A 32x16 application window. Goal: Fly from Warsaw. Already typed into fields: Warsaw. Completed steps so far: 1) click submit_or_search at center (changed); 2) type_into 'Warsaw' -> text_input at center (changed); 3) press_enter (changed)."
+        for q in asked[0].questions { assert "$q".contains("Fly from Warsaw") == (q.name != "type_text") }
         let records = read_journal("/j")?
         assert records[1].event is .FrameCaptured { step_index: 0, .. } && records[records.len() - 1].event is .RunStopped { status: .Done, .. }
         assert records[2].event is .DecisionMade { postcond_prob: .Some(p), .. } && p == 0.05
@@ -771,6 +798,11 @@ test "desktop_do: every action becomes its input" {
         ("double_click", .None, [.Click { x: 16.0, y: 8.0, clicks: 2 }], aimed.clone()),
         ("type_into", .None, [middle_click()], aimed.clone()),
         ("type_into", .Some(" "), [middle_click()], aimed),
+        ("type_into", .Some("a b"), retyped("a b"), .Region { rects: [MIDDLE] }),
+        ("drag", .Some("x"), [.Drag { x1: 16.0, y1: 8.0, x2: 28.0, y2: 4.0, button: "left", steps: 8 }], .Region { rects: [MIDDLE, CORNER] }),
+        ("press_enter", .None, [.Key { key: "Return" }], .None),
+        ("press_escape", .None, [.Key { key: "Escape" }], .None),
+        ("press_tab", .None, [.Key { key: "Tab" }], .None),
         ("scroll_down", .Some("x"), [.Scroll { x: 16.0, y: 8.0, dx: 0.0, dy: 45.0 }], .None),
         ("scroll_up", .None, [.Scroll { x: 16.0, y: 8.0, dx: 0.0, dy: -45.0 }], .None),
     ]
@@ -778,8 +810,9 @@ test "desktop_do: every action becomes its input" {
         // What needs no target does not care that there is none.
         let replies: Vec<Vec<NamedAnswer>> = [judged(0.0, action, if guard is .None { 0.0 } else { 0.9 }, text), judged(0.9, "done", 0.0, .None)]
         provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel(replies) } {
-            let result = desktop_do(goal_of("g"))?
+            let result = desktop_do(DesktopDoRequest { escalate_model: .None, ..goal_of("g") })?
             assert result.status is .Done && result.decider_calls == 2 && calls_of("act") == [act_call("f0", events, guard)]
+            assert result.events_applied == events.len() && ModelSpy.asked()[1].state.contains("Already typed") == (text == .Some("a b"))
         }
     }
     provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([judged(0.0, "fly", 0.9, .None)]) } {
@@ -790,8 +823,9 @@ test "desktop_do: every action becomes its input" {
 
 test "desktop_do: what the default model is unsure of goes to the stronger one once" {
     let sure: Vec<NamedAnswer> = judged(0.95, "click", 0.9, .None)
-    let absent_target: Vec<NamedAnswer> = judged(0.0, "click", 0.9, .None)
-    absent_target[2] = NamedAnswer { name: "next_target", ..absent(0) }
+    let absent_target: Vec<NamedAnswer> = but(judged(0.0, "click", 0.9, .None), NamedAnswer { name: "click_target", ..absent(0) })
+    let enter: Vec<NamedAnswer> = judged(0.0, "press_enter", 0.0, .None)
+    let drag: Vec<NamedAnswer> = judged(0.0, "drag", 0.9, .None)
     let cases: Vec<(ModelTier, Vec<NamedAnswer>, bool)> = [
         (.Local, judged(0.40, "press_enter", 0.0, .None), true),
         (.Local, judged(0.84, "press_enter", 0.0, .None), true),
@@ -801,19 +835,34 @@ test "desktop_do: what the default model is unsure of goes to the stronger one o
         (.Local, judged(0.0, "type_into", 0.64, .Some("x")), true),
         (.Local, absent_target, true),
         (.Local, judged(0.0, "scroll_down", 0.0, .None), false),
-        (.Local, judged(0.0, "stuck", 0.0, .None), false),
+        (.Local, judged(0.0, "stuck", 0.0, .None), true),
+        (.Small, judged(0.0, "stuck", 0.0, .None), true),
+        (.Small, but(enter, choice_of("next_action", "press_enter", 0.69)), true),
+        (.Small, but(enter, choice_of("next_action", "press_enter", 0.70)), false),
+        (.Small, judged(0.0, "type_into", 0.9, .None), true),
+        (.Small, judged(0.0, "type_into", 0.9, .Some(" ")), true),
+        (.Small, judged(0.0, "type_into", 0.9, .Some("x")), false),
+        (.Small, judged(0.0, "wait", 0.0, .None), false),
+        (.Small, drag.clone(), false),
+        (.Small, but(drag, corner("drag_to", 0.64)), true),
+        (.Small, but(drag, corner("drag_from", 0.64)), true),
+        (.Small, but(drag, NamedAnswer { name: "drag_to", ..absent(0) }), true),
         (.Local, judged(0.85, "click", 0.0, .None), true),
         (.Local, judged(0.85, "press_enter", 0.0, .None), false),
+        (.Local, judged(0.90, "stuck", 0.0, .None), true),
+        (.Small, judged(0.90, "stuck", 0.0, .None), false),
+        (.Small, judged(0.85, "click", 0.0, .None), false),
+        (.Small, judged(0.84, "stuck", 0.0, .None), true),
     ]
     for (default_model, first, escalates) in cases {
         provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([first.clone(), sure.clone()]) } {
             let result = desktop_do(DesktopDoRequest { default_model, ..goal_of("g") })?
             assert (asked_models().contains("d1.3-ultra") && calls_of("act").is_empty()) == escalates
-            if escalates { assert result.status is .Done && ModelSpy.asked()[0].images == ModelSpy.asked()[1].images }
+            if escalates { assert result.status is .Done && result.completed_steps == 0 && ModelSpy.asked()[0].images == ModelSpy.asked()[1].images }
         }
     }
     // The stronger one has the last word, and none is asked where there is none.
-    let unsure: Vec<NamedAnswer> = judged(0.0, "click", 0.5, .None)
+    let unsure: Vec<NamedAnswer> = judged(0.0, "click", 0.45, .None)
     let ends: Vec<(Option<ModelTier>, u32)> = [(.Some(.Ultra), 2), (.Some(.Local), 1), (.None, 1)]
     for (escalate_model, calls) in ends {
         provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([unsure.clone(), unsure.clone()]) } {
@@ -823,12 +872,63 @@ test "desktop_do: what the default model is unsure of goes to the stronger one o
     }
 }
 
+test "desktop_do: a goal that is achieved takes no stronger model, whatever comes next" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([judged(0.90, "stuck", 0.0, .None)]) } {
+        let result = desktop_do(goal_of("g"))?
+        assert result.status is .Done && result.decider_calls == 1 && asked_models() == ["d1.3"]
+    }
+}
+
+/// [[judged]] for `action`, with every box in it `found` and sure as given.
+priv fn judged_boxes(action: str, found: f64, confidence: f64) -> Vec<NamedAnswer> {
+    [
+        if a.answer is .Box { rect: .Some(rect), .. } {
+            NamedAnswer { name: a.name.clone(), answer: .Box { rect: .Some(rect), found, confidence } }
+        } else {
+            a.clone()
+        }
+        for a in judged(0.0, action, confidence, .None)
+    ]
+}
+
+test "desktop_do: the strongest model may be less sure of the box of what it found" {
+    let done: Vec<NamedAnswer> = judged(0.9, "done", 0.0, .None)
+    for action in ["click", "drag"] {
+        for (found, confidence, holds) in [(0.96f64, 0.52f64, true), (0.55, 0.48, true), (0.54, 0.52, false), (0.96, 0.45, false)] {
+            let small = judged_boxes(action, found, confidence)
+            provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([small.clone(), small, done.clone()]) } {
+                let result = desktop_do(goal_of("g"))?
+                // It is still asked only since the default model is held to more.
+                assert asked_models().slice(0, 2) == ["d1.3", "d1.3-ultra"]
+                if holds {
+                    assert result.status is .Done && (result.completed_steps, result.events_applied, result.decider_calls) == (1, 1, 3)
+                } else {
+                    assert result.status is .LowConfidence && result.decider_calls == 2 && calls_of("act").is_empty()
+                }
+            }
+        }
+    }
+    // Both ends of a drag must hold.
+    let first = judged_boxes("drag", 0.96, 0.52)
+    let half = but(first, corner("drag_to", 0.45))
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([first, half]) } {
+        assert desktop_do(goal_of("g"))?.status is .LowConfidence && calls_of("act").is_empty()
+    }
+    // No other model may.
+    let small = judged_boxes("click", 0.96, 0.52)
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([small]) } {
+        assert desktop_do(DesktopDoRequest { escalate_model: .None, ..goal_of("g") })?.status is .LowConfidence
+    }
+}
+
 test "desktop_do: ends where nothing more can be done" {
-    let absent_target: Vec<NamedAnswer> = judged(0.0, "click", 0.9, .None)
-    absent_target[2] = NamedAnswer { name: "next_target", ..absent(0) }
+    let absent_target: Vec<NamedAnswer> = but(judged(0.0, "click", 0.9, .None), NamedAnswer { name: "click_target", ..absent(0) })
+    let absent_end: Vec<NamedAnswer> = but(judged(0.0, "drag", 0.9, .None), NamedAnswer { name: "drag_to", ..absent(0) })
     let cases: Vec<(Vec<NamedAnswer>, RunStopStatus)> = [
         (judged(0.0, "stuck", 0.9, .None), .TargetNotFound),
         (absent_target, .TargetNotFound),
+        (absent_end, .TargetNotFound),
+        (but(judged(0.0, "drag", 0.9, .None), corner("drag_to", 0.6)), .LowConfidence),
         (judged(0.0, "click", 0.6, .None), .LowConfidence),
         (judged(0.69, "done", 0.9, .None), .LowConfidence),
         (judged(0.70, "done", 0.9, .None), .Done),
@@ -840,12 +940,6 @@ test "desktop_do: ends where nothing more can be done" {
             assert result.status == status && result.events_applied == 0 && result.input_committed is .None
             assert (result.completed_steps, result.total_steps) == (0, 0) && result.last_frame_png_base64.is_some() == (status != .Done)
         }
-    }
-    // Nothing changes.
-    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([judged(0.0, "click", 0.9, .None)]) } {
-        let result = desktop_do(goal_of("g"))?
-        assert result.status is .NoEffect && result.stopped_at == .Some(0) && result.input_committed is .All
-        assert (result.completed_steps, result.total_steps, result.steps.len()) == (0, 1, 1)
     }
     // The same key turns the same thing on and off.
     let enter: Vec<NamedAnswer> = judged(0.0, "press_enter", 0.0, .None)
@@ -903,8 +997,154 @@ test "desktop_do: a target that changed first is judged again, and one that is g
     }
 }
 
-test "told_steps: tells the last six" {
-    assert told_steps(["s$i" for i in 0..8]) == "Completed steps so far: 3) s2; 4) s3; 5) s4; 6) s5; 7) s6; 8) s7."
+test "desktop_do: only the answers about the action it chose count" {
+    // The box of each action is where the others have none, or a sure one elsewhere.
+    let heads: Vec<str> = ["click_target", "type_target", "drag_from", "drag_to"]
+    let cases: Vec<(str, Vec<str>, Vec<DesktopEvent>)> = [
+        ("click", ["click_target"], [middle_click()]),
+        ("double_click", ["click_target"], [.Click { x: 16.0, y: 8.0, clicks: 2 }]),
+        ("type_into", ["type_target"], retyped("a")),
+        ("drag", ["drag_from", "drag_to"], [.Drag { x1: 16.0, y1: 8.0, x2: 28.0, y2: 4.0 }]),
+        ("press_tab", [], [.Key { key: "Tab" }]),
+    ]
+    for (action, own, events) in cases {
+        for decoy in [false, true] {
+            let first: Vec<NamedAnswer> = judged(0.0, action, 0.9, .Some("a"))
+            for head in heads {
+                if decoy && !own.contains(head) { first = but(first, corner(head, 0.99)) }
+            }
+            provide {
+                std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel([first, judged(0.9, "done", 0.0, .None)])
+            } {
+                let result = desktop_do(DesktopDoRequest { journal_path: .Some("/j"), ..goal_of("g") })?
+                assert result.status is .Done && asked_models() == ["d1.3", "d1.3"]
+                let rects: Vec<Rect> = if action == "drag" { [MIDDLE, CORNER] } else { [MIDDLE] }
+                assert calls_of("act") == [act_call("f0", events, if own.is_empty() { .None } else { .Region { rects } })]
+                assert read_journal("/j")?[2].event is .DecisionMade { boxes, .. } && [b.label.clone() for b in boxes] == own
+            }
+        }
+    }
+    // An answer that the action needs must be there.
+    let boxless: Vec<NamedAnswer> = [a.clone() for a in judged(0.0, "click", 0.9, .None) if a.name != "click_target"]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([boxless]) } {
+        assert (try desktop_do(goal_of("g"))) is .Err(.Decider { err: .Decode { detail } }) && detail.contains("click_target")
+    }
+}
+
+test "desktop_do: input without any effect is told to the stronger model, and only a second one in a row ends it" {
+    let click: Vec<NamedAnswer> = judged(0.0, "click", 0.9, .None)
+    let typing: Vec<NamedAnswer> = judged(0.0, "type_into", 0.9, .Some("a"))
+    let enter: Vec<NamedAnswer> = judged(0.0, "press_enter", 0.0, .None)
+    let done: Vec<NamedAnswer> = judged(0.9, "done", 0.0, .None)
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 0, 50, 50, 100]))
+        ScriptedModel([typing.clone(), typing.clone(), click.clone(), enter, done])
+    } {
+        let result = desktop_do(goal_of("g"))?
+        assert result.status is .Done && (result.completed_steps, result.total_steps, result.events_applied) == (4, 4, 10)
+        // One look by the stronger model makes up for each, without one by the default model before.
+        assert asked_models() == ["d1.3", "d1.3-ultra", "d1.3", "d1.3-ultra", "d1.3"]
+        let asked = ModelSpy.asked()
+        // Text counts as typed once it shows, and only once.
+        assert asked[1].state.ends_with("Goal: g. Completed steps so far: 1) type_into 'a' -> text_input at center (no change).")
+        assert asked[2].state.contains("Goal: g. Already typed into fields: a. Completed steps so far: 1) ")
+        assert asked[2].state.ends_with("; 2) type_into 'a' -> text_input at center (changed).")
+        assert asked[4].state.ends_with("; 3) click submit_or_search at center (no change); 4) press_enter (changed).")
+    }
+    for (escalate_model, second) in [(Option<ModelTier>.Some(.Ultra), "d1.3-ultra"), (.None, "d1.3"), (.Some(.Small), "d1.3")] {
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([click.clone(), click.clone()]) } {
+            let result = desktop_do(DesktopDoRequest { escalate_model, ..goal_of("g") })?
+            assert result.status is .NoEffect && result.stopped_at == .Some(1) && result.input_committed is .All
+            assert (result.completed_steps, result.total_steps, result.steps.len()) == (1, 2, 2) && asked_models() == ["d1.3", second.clone()]
+            assert result.reason == "nothing changed after: click submit_or_search at center"
+        }
+    }
+    // Damage is a change, even when the pixels are the same after it.
+    let blinked = SettleScript { token: tok("s"), changed_rects: [CORNER] }
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(ReplayScenario { settles: [blinked], ..scene([0]) })
+        ScriptedModel([click, judged(0.9, "done", 0.0, .None)])
+    } {
+        assert desktop_do(goal_of("g"))?.status is .Done
+        assert asked_models() == ["d1.3", "d1.3"] && ModelSpy.asked()[1].state.contains("(changed)")
+    }
+}
+
+test "desktop_do: a wait sends nothing, and counts as a step without effect when nothing changes" {
+    let wait: Vec<NamedAnswer> = judged(0.2, "wait", 0.0, .None)
+    let done: Vec<NamedAnswer> = judged(0.9, "done", 0.0, .None)
+    let ignore: Vec<Rect> = [Rect { x: 1, y: 2, width: 3, height: 4 }]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 0, 50])), ScriptedModel([wait.clone(), wait.clone(), done.clone()]) } {
+        let result = desktop_do(DesktopDoRequest { ignore_rects: ignore.clone(), ..goal_of("g") })?
+        assert result.status is .Done && (result.completed_steps, result.total_steps, result.events_applied) == (2, 2, 0)
+        assert result.input_committed is .None && calls_of("act").is_empty()
+        assert calls_of("settle") == ["settle editor @f$i 250 1000 ${std.json.encode(ignore)}" for i in 0..2]
+        assert [(s.step_id.clone(), s.summary.clone(), s.events_applied, s.postcond_prob) for s in result.steps]
+            == [("do-0", "wait", 0, Option<f64>.Some(0.2)), ("do-1", "wait", 0, .Some(0.2))]
+        assert asked_models() == ["d1.3", "d1.3-ultra", "d1.3"]
+        assert ModelSpy.asked()[2].state.ends_with("1) wait (no change); 2) wait (changed).")
+    }
+    // It waits no longer than the run may take, and counts together with input.
+    let click: Vec<NamedAnswer> = judged(0.0, "click", 0.9, .None)
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0])), ScriptedModel([click, wait.clone()]) } {
+        let result = desktop_do(DesktopDoRequest { budget: ReflexBudget { max_wall_ms: 500 }, ..goal_of("g") })?
+        assert result.status is .NoEffect && result.reason == "nothing changed after: wait" && result.completed_steps == 1
+        assert result.input_committed is .None && calls_of("settle")[1].contains(" 250 500 ")
+    }
+    // A target that goes back and forth while it loads is no loop.
+    provide {
+        std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 0, 50, 0]))
+        ScriptedModel([wait.clone(), wait.clone(), wait.clone(), wait, done])
+    } {
+        let result = desktop_do(goal_of("g"))?
+        assert result.status is .Done && result.completed_steps == 4
+    }
+}
+
+test "desktop_do: the same text in the same field is a loop, and another is none" {
+    for (last, status) in [("a", RunStopStatus.LoopDetected), ("c", .Done)] {
+        let replies: Vec<Vec<NamedAnswer>> = [
+            judged(0.0, "type_into", 0.9, .Some("a")), judged(0.0, "type_into", 0.9, .Some("b")),
+            judged(0.0, "type_into", 0.9, .Some(last.clone())), judged(0.9, "done", 0.0, .None),
+        ]
+        provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 0, 50])), ScriptedModel(replies) } {
+            assert desktop_do(goal_of("g"))?.status == status
+            if status is .Done { assert ModelSpy.asked()[3].state.contains("Already typed into fields: a, b, c. ") }
+        }
+    }
+}
+
+test "sprint_questions: tells what each choice means, and when the goal is achieved" {
+    let asked = sprint_questions("g")
+    assert asked[0].question is .Noul { true_criteria: .Some(_), false_criteria: .Some(_), .. }
+    let cases: Vec<(u64, str)> = [
+        (1, "click double_click drag type_into press_enter press_escape press_tab scroll_down scroll_up wait done stuck"),
+        (7, "consent_or_banner text_input dropdown_trigger dropdown_option date_or_calendar submit_or_search retry_or_reload menu_or_toolbar tab_or_link cell_or_item dialog_control other_control"),
+    ]
+    for (i, names) in cases {
+        assert asked[i].question is .Choice { options, .. } && std.text.join([o.name.clone() for o in options], " ") == names
+            && !options.any(|o| o.description.is_empty())
+    }
+}
+
+test "zone_of: a step is told by the part of the frame it was in, and a drag by where it ends too" {
+    let points: Vec<(f64, f64)> = [
+        (0.0, 0.0), (30.0, 19.0), (60.0, 0.0), (29.0, 20.0), (45.0, 30.0), (90.0, 39.0), (0.0, 40.0), (59.0, 60.0), (90.0, 60.0),
+    ]
+    assert [zone_of(aim_point(x, y), (90, 60)) for (x, y) in points] == [z.clone() for z in ZONES]
+    // The start is the middle of the frame, and the end its corner.
+    let replies: Vec<Vec<NamedAnswer>> = [but(judged(0.0, "drag", 0.9, .None), corner("drag_to", 0.8)), judged(0.9, "done", 0.0, .None)]
+    provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 200])), ScriptedModel(replies) } {
+        let result = desktop_do(goal_of("g"))?
+        assert result.steps[0].summary == "drag cell_or_item at center -> top-right conf=0.80"
+        assert ModelSpy.asked()[1].state.ends_with(" 1) drag cell_or_item at center -> top-right (changed).")
+    }
+}
+
+test "told_steps: tells the last sixteen" {
+    let last = std.text.join(["${i + 1}) s$i" for i in 2..18], "; ")
+    assert told_steps(["s$i" for i in 0..18]) == "Completed steps so far: $last." && last.starts_with("3) s2; ") && last.ends_with("; 18) s17")
+    assert told_steps(["s$i" for i in 0..16]).starts_with("Completed steps so far: 1) s0; ")
     assert two_places(0.0) == "0.00" && two_places(0.999) == "1.00" && two_places(0.914) == "0.91"
 }
 

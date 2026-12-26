@@ -29,22 +29,76 @@ priv const GOAL_DONE: f64 = 0.85
 priv const GOAL_AGREED: f64 = 0.70
 priv const GOAL_DOUBT: f64 = 0.40
 
+/// How sure the model must be of the next action of a sprint, or a stronger one has a look.
+priv const ACTION_CONF_MIN: f64 = 0.70
+
+/// How sure `d1.3-ultra` must be that a target of a sprint is there, and then of its box. It is less sure of the bounds of
+/// something as small as a cell even when it has the middle right.
+priv const SPRINT_ULTRA_FOUND_MIN: f64 = 0.55
+priv const SPRINT_ULTRA_CONF_MIN: f64 = 0.48
+
 /// How many of its last steps a sprint tells the model.
-priv const TOLD_STEPS: u64 = 6
+priv const TOLD_STEPS: u64 = 16
+
+/// How long a sprint that waits gives the target to change and stand still.
+priv const WAIT_TIMEOUT_MS: u64 = 1000
+
+/// After how many steps in a row that changed nothing a sprint ends.
+priv const MAX_CONSECUTIVE_NO_EFFECT: u32 = 2
 
 /// How far one step of a sprint scrolls: three notches of a wheel.
 priv const SCROLL_STEP: f64 = 45.0
 
 /// What a sprint can do next, and what the model is told about it.
-priv const SPRINT_ACTIONS: [(str, str); 8] = [
-    ("click", "Click one UI element once, such as a button, a link, a tab, a checkbox or a menu item."),
-    ("double_click", "Double-click one UI element, to open or edit it."),
-    ("type_into", "Click one input field and type text from the goal into it."),
-    ("press_enter", "Press Enter, to submit or confirm what has the focus."),
-    ("scroll_down", "Scroll down, because what is needed next is further below."),
-    ("scroll_up", "Scroll up, because what is needed next is further above."),
-    ("done", "Nothing is left to do: the goal is achieved, and the result is visible."),
-    ("stuck", "No action visible here leads toward the goal."),
+priv const SPRINT_ACTIONS: [(str, str); 12] = [
+    ("click", "Click one UI element once (button, link, tab, checkbox, radio, dropdown, menu item, suggestion, date cell, or retry button)."),
+    ("double_click", "Double-click one UI element to open, activate, or edit it."),
+    ("drag", "Press and drag from one UI element to another ONLY to select a range of cells/text or move a slider/handle."),
+    ("type_into", "Click one text input field, replace any existing text in it, and type the next needed value from the goal."),
+    ("press_enter", "Press Enter to submit or confirm what currently has keyboard focus."),
+    ("press_escape", "Press Escape to dismiss an unwanted popup, dropdown, menu, tooltip, or modal."),
+    ("press_tab", "Press Tab to move focus to the next input field or cell."),
+    ("scroll_down", "Scroll down because what is needed next is below the visible area."),
+    ("scroll_up", "Scroll up because what is needed next is above the visible area."),
+    ("wait", "Wait ~1 second without sending input ONLY while content, a dropdown, or results are visibly loading (spinner, progress bar, skeleton)."),
+    ("done", "Stop: all requirements of the goal are visibly satisfied on screen."),
+    ("stuck", "No visible UI action can advance the goal."),
+]
+
+/// What a sprint can act on, which is how it remembers its steps.
+priv const TARGET_KINDS: [(str, str); 12] = [
+    ("consent_or_banner", "A button or link of a consent, cookie, privacy, or notification banner."),
+    ("text_input", "An editable text field, search box, or combobox."),
+    ("dropdown_trigger", "A control that opens a dropdown, select list, or option picker."),
+    ("dropdown_option", "An option or suggestion inside an open dropdown or autocomplete list."),
+    ("date_or_calendar", "A date field, calendar day, or month navigation control."),
+    ("submit_or_search", "A button that submits, searches, applies, saves, or finishes."),
+    ("retry_or_reload", "A button that retries or reloads after an error."),
+    ("menu_or_toolbar", "A menu, menu item, or toolbar button."),
+    ("tab_or_link", "A tab, navigation entry, or link."),
+    ("cell_or_item", "A table cell, list row, file, or selectable content item."),
+    ("dialog_control", "A button or option inside a dialog, wizard, or modal window."),
+    ("other_control", "Any other control, such as a checkbox, radio button, slider, or key."),
+]
+
+/// How a sprint chooses its next action.
+priv const SPRINT_RULES: [str; 11] = [
+    "Do not repeat steps already completed and visibly reflected on screen.",
+    "Dismiss blocking consent, cookie, privacy, or modal banners first with click.",
+    "If an error message with a Retry or Reload button is visible, click it.",
+    "Fill all required fields and options before clicking Search, Submit, Apply, or Finish.",
+    "Do not re-type into a field that already shows the requested value.",
+    "After typing into an autocomplete or combobox field, click the matching suggestion in the open dropdown before moving to the next field.",
+    "For date pickers, click the date field, navigate to the target month if needed, click the target day, then click Done/Apply if present.",
+    "Use wait ONLY while content or results are visibly loading (spinner, progress bar, skeleton).",
+    "Use drag ONLY to select a range of cells/text or move a slider; otherwise prefer click.",
+    "If the previous step had (no change), try a different control or action instead of repeating the same click.",
+    "Choose done ONLY when all requirements of the goal are visibly satisfied on screen.",
+]
+
+/// The parts of a frame in which a sprint remembers its targets, row by row.
+priv const ZONES: [str; 9] = [
+    "top-left", "top-center", "top-right", "middle-left", "center", "middle-right", "bottom-left", "bottom-center", "bottom-right",
 ]
 
 /// The reason a run ends before its last step.
@@ -124,10 +178,17 @@ priv struct Judgement {
     goal_done: f64
     /// The name of one of [[SPRINT_ACTIONS]].
     action: str
-    /// What the action is for, labelled with its name.
+    action_confidence: f64
+    /// What the action is for, or where it starts to drag. Nothing when the action needs no target.
     target: JournalBox
+    /// Where a drag ends.
+    drag_to: Option<JournalBox> = .None
+    /// The name of one of [[TARGET_KINDS]], or empty when the action needs no target.
+    kind: str = ""
     /// Empty when there is nothing to type.
-    text: str
+    text: str = ""
+    /// Whether `d1.3-ultra` made it, which no stronger model can better.
+    from_ultra: bool = false
 }
 
 // The tools.
@@ -199,7 +260,8 @@ pub fn desktop_run(req: DesktopRunRequest) -> DesktopRunResult
 
 /// Goes for `req.goal` one step at a time: each time, the model tells from the frame in one decision whether the goal is
 /// achieved, which action comes next, on what, and what to type. What it is unsure of, `req.escalate_model` is asked once
-/// more. After the last step that the budget allows, it only looks whether the goal is achieved.
+/// more, and that alone chooses the step after one that changed nothing. A second such step in a row ends the run. After the
+/// last step that the budget allows, it only looks whether the goal is achieved.
 ///
 /// In the result, `total_steps` counts the steps that were begun, since nobody planned any.
 pub fn desktop_do(req: DesktopDoRequest) -> DesktopRunResult
@@ -527,16 +589,27 @@ priv fn Run.see_effect(
     fails { Halt, ReflexError }
 {
     let (old, before_png) = run.observe(req, now, req.idle_timeout_ms, ignore)?
-    let pre_tile_hash = masked_tile_hash(old, ignore)
-    let post_tile_hash = run.tile_hash(ignore)?
-    if pre_tile_hash == post_tile_hash && run.changed_rects.is_empty() && !run.overflowed {
+    let .Some(hashes) = run.change_since(old, ignore)? else {
         fail Halt { status: .NoEffect, reason: "nothing changed after: $what" }
     }
-    let key = LoopKey { pre_tile_hash, step_id: name.clone(), cells: aimed_cells(aims), post_tile_hash }
+    run.check_loop(hashes, name, aims, what)?
+    (move old, move before_png)
+}
+
+/// The tile hashes of `old`, the frame before the last [[Run.observe]], and of the latest one, or `.None` when nothing
+/// changed in between.
+priv fn Run.change_since(run: Run, old: DesktopFrame, ignore: Vec<Rect>) -> Option<(str, str)> fails { ReflexError } {
+    let (pre, post) = (masked_tile_hash(old, ignore), run.tile_hash(ignore)?)
+    if pre == post && run.changed_rects.is_empty() && !run.overflowed { .None } else { .Some((pre, post)) }
+}
+
+/// Fails when the input `name` at `aims` took the target from the first of `hashes` to the second before.
+priv fn Run.check_loop(mut run: Run, hashes: (str, str), name: str, aims: Vec<Aim>, what: str) fails { Halt } {
+    let (pre, post) = hashes
+    let key = LoopKey { pre_tile_hash: pre.clone(), step_id: name.clone(), cells: aimed_cells(aims), post_tile_hash: post.clone() }
     if seen_before(mut run.loop_ring, key) {
         fail Halt { status: .LoopDetected, reason: "the same input had the same effect before: $what" }
     }
-    (move old, move before_png)
 }
 
 /// Waits up to `timeout_ms` until the target stands still after `now`, and makes that the latest frame. Returns the frame
@@ -747,14 +820,18 @@ priv fn Run.pursue(mut run: Run, req: DesktopRunRequest, goal: str, ignore: Vec<
     fails { Halt, ReflexError }
 {
     let taken: Vec<str> = []
+    let typed: Vec<str> = []
     let retries: u32 = 0
+    // How many steps in a row changed nothing.
+    let idle: u32 = 0
     run.at_ms = monotonic_ms()
     loop {
         run.check_time(req)?
         if !run.current {
             run.capture(req, ignore)?
         }
-        let seen = run.judge(req, goal, taken)?
+        let size = run.frame_size()?
+        let seen = run.judge(req, goal, sprint_state(size, goal, typed, taken), idle > 0)?
         if seen.goal_done >= GOAL_DONE || (seen.action == "done" && seen.goal_done >= GOAL_AGREED) {
             return Halt { status: .Done, reason: "the goal is achieved: ${seen.goal_done}" }
         }
@@ -768,80 +845,161 @@ priv fn Run.pursue(mut run: Run, req: DesktopRunRequest, goal: str, ignore: Vec<
         if run.at >= req.budget.max_steps.to_u64() {
             fail Halt { status: .BudgetExhausted, reason: "all ${req.budget.max_steps} steps are used" }
         }
-        let aim: Option<Aim> = if seen.is_aimed() { .Some(run.aim_sure(seen.target, req.thresholds)?) } else { .None }
-        let events = seen.events(aim, run.middle()?)?
-        let guard: InputGuard = if aim is .Some(a) { .Region { rects: [a.area], ignore: ignore.clone() } } else { .None }
+        // Where the action aims, and where a drag ends after that.
+        let aims: Vec<Aim> = []
+        if seen.is_aimed() { aims.push(run.aim_sure(seen.target, seen.limits_of(seen.target, req.thresholds))?) }
+        if seen.drag_to is .Some(end) { aims.push(run.aim_sure(end, seen.limits_of(end, req.thresholds))?) }
+        let what = seen.describe(aims, size)
         let .Some(frame) = run.frame else { fail .Encode { detail: "no frame to act on" } }
-        let basis = frame.token.clone()
-        let what = seen.describe(aim)
-        let outcome = run.apply(req, basis, events, guard)?
-        let applied = applied_of(outcome)
-        if applied > 0 {
-            let summary = if aim is .Some(_) { "$what conf=${two_places(seen.target.confidence)}" } else { what.clone() }
-            run.credit_step(run.at, "do-${run.at}", applied, summary)
-            run.summaries[run.summaries.len() - 1].postcond_prob = .Some(seen.goal_done)
-            run.clock_steps(run.at)
+        let since = frame.token.clone()
+        let longest_ms = req.idle_timeout_ms
+        if seen.action == "wait" {
+            run.check_time(req)?
+            let spent_ms = monotonic_ms().saturating_sub(run.started_ms)
+            longest_ms = std.num.min(WAIT_TIMEOUT_MS, req.budget.max_wall_ms.saturating_sub(spent_ms))
+            run.credit_sprint(seen, 0, what)
+        } else {
+            let events = seen.events(aims, run.middle()?)?
+            let guard: InputGuard = if aims.is_empty() { .None } else { .Region { rects: [a.area for a in aims], ignore: ignore.clone() } }
+            let outcome = run.apply(req, since, events, guard)?
+            let applied = applied_of(outcome)
+            if applied > 0 { run.credit_sprint(seen, applied, what) }
+            if halted_by(outcome, events.len()) is .Some(halt) {
+                fail Halt { status: halt.status, reason: halt.reason.clone() }
+            }
+            let .Applied { now, .. } = outcome else {
+                run.check_retries(req, retries)?
+                retries += 1
+                continue
+            }
+            since = now.clone()
         }
-        if halted_by(outcome, events.len()) is .Some(halt) {
-            fail Halt { status: halt.status, reason: halt.reason.clone() }
+
+        let (old, _) = run.observe(req, since, longest_ms, ignore)?
+        if run.change_since(old, ignore)? is .Some(hashes) {
+            if seen.action != "wait" {
+                // What is typed belongs to the input: another text in the same field is no loop.
+                let name = if seen.action == "type_into" { "type_into ${seen.text}" } else { seen.action.clone() }
+                run.check_loop(hashes, name, aims, what)?
+            }
+            idle = 0
+            taken.push("$what (changed)")
+            if seen.action == "type_into" && !seen.text.is_empty() && !typed.contains(seen.text) { typed.push(seen.text.clone()) }
+        } else {
+            idle += 1
+            if idle >= MAX_CONSECUTIVE_NO_EFFECT {
+                fail Halt { status: .NoEffect, reason: "nothing changed after: $what" }
+            }
+            taken.push("$what (no change)")
         }
-        let .Applied { now, .. } = outcome else {
-            run.check_retries(req, retries)?
-            retries += 1
-            continue
-        }
-        let aims: Vec<Aim> = if aim is .Some(a) { [a] } else { [] }
-        // What is typed belongs to the input: another text in the same field is no loop.
-        let name = if events.len() == 2 { "${seen.action} ${seen.text}" } else { seen.action.clone() }
-        let _ = run.see_effect(req, now, ignore, name, aims, what)?
-        taken.push(what)
         run.at += 1
         run.at_ms = monotonic_ms()
         retries = 0
     }
 }
 
-/// What the default model makes of the latest frame, or the stronger one where that is unsure.
-priv fn Run.judge(mut run: Run, req: DesktopRunRequest, goal: str, taken: Vec<str>) -> Judgement
+/// Writes down that `applied` events of the sprint step at hand, which is `what`, were applied.
+priv fn Run.credit_sprint(mut run: Run, seen: Judgement, applied: u64, what: str) needs { std.sys.Clock } {
+    let summary = what.clone()
+    if seen.is_aimed() {
+        // A drag is as sure as the less sure of its ends.
+        let sure = if seen.drag_to is .Some(end) { std.num.min(seen.target.confidence, end.confidence) } else { seen.target.confidence }
+        summary = "$what conf=${two_places(sure)}"
+    }
+    run.credit_step(run.at, "do-${run.at}", applied, summary)
+    run.summaries[run.summaries.len() - 1].postcond_prob = .Some(seen.goal_done)
+    run.clock_steps(run.at)
+}
+
+/// What the default model makes of the latest frame in `state`, or the stronger one where that is unsure. With
+/// `force_escalate` only the stronger one is asked, if there is one.
+priv fn Run.judge(mut run: Run, req: DesktopRunRequest, goal: str, state: str, force_escalate: bool) -> Judgement
     needs { Decider, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
 {
-    let seen = run.judge_with(req, req.default_model, goal, taken)?
-    let limits = req.thresholds
-    let doubtful = (seen.goal_done >= GOAL_DOUBT && seen.goal_done < GOAL_DONE)
-        || (seen.action == "done" && req.default_model is .Local)
-        || (seen.is_aimed() && doubt(seen.target, limits) is .Some(_))
-    if doubtful && req.escalate_model is .Some(stronger) && stronger != req.default_model {
-        return run.judge_with(req, stronger, goal, taken)?
+    let stronger: Option<ModelTier> = if req.escalate_model is .Some(m) && m != req.default_model { .Some(m) } else { .None }
+    if force_escalate && stronger is .Some(model) {
+        return run.judge_with(req, model, goal, state)?
+    }
+    let seen = run.judge_with(req, req.default_model, goal, state)?
+    if stronger is .Some(model) && seen.is_doubtful(req.default_model, req.thresholds) {
+        return run.judge_with(req, model, goal, state)?
     }
     seen
 }
 
-/// What `model` makes of the latest frame, after the steps `taken` toward `goal`.
-priv fn Run.judge_with(mut run: Run, req: DesktopRunRequest, model: ModelTier, goal: str, taken: Vec<str>) -> Judgement
+/// Whether a stronger model than `model`, which `seen` is from, should have a look. Once the goal is achieved the next
+/// action does not matter, but the local model is not trusted with that alone.
+priv fn Judgement.is_doubtful(seen: Judgement, model: ModelTier, limits: ReflexThresholds) -> bool {
+    if seen.goal_done >= GOAL_DONE && !(model is .Local) {
+        return false
+    }
+    (seen.goal_done >= GOAL_DOUBT && seen.goal_done < GOAL_DONE)
+        || (seen.action == "done" && model is .Local)
+        || seen.action_confidence < ACTION_CONF_MIN
+        || seen.action == "stuck"
+        || (seen.action == "type_into" && seen.text.is_empty())
+        || (seen.is_aimed() && doubt(seen.target, limits) is .Some(_))
+        || (seen.drag_to is .Some(end) && doubt(end, limits) is .Some(_))
+}
+
+/// The `limits` that `b`, a target of `seen`, must keep to be acted on.
+priv fn Judgement.limits_of(seen: Judgement, b: JournalBox, limits: ReflexThresholds) -> ReflexThresholds {
+    if seen.from_ultra && b.found >= SPRINT_ULTRA_FOUND_MIN {
+        ReflexThresholds { box_conf_min: std.num.min(limits.box_conf_min, SPRINT_ULTRA_CONF_MIN), ..limits }
+    } else {
+        limits
+    }
+}
+
+/// What `model` makes of the latest frame in `state` on the way to `goal`. Of the answers about targets and text, only those
+/// for the action it chose count.
+priv fn Run.judge_with(mut run: Run, req: DesktopRunRequest, model: ModelTier, goal: str, state: str) -> Judgement
     needs { Decider, std.sys.Clock, std.sys.Fs }
     fails { Halt, ReflexError }
 {
-    let (width, height) = run.frame_size()?
     let reply = run.decide(req, DecideRequest {
-        model,
-        state: "A ${width}x$height application window. Goal: $goal. ${told_steps(taken)}",
-        images: [run.encoded()?],
-        questions: sprint_questions(goal),
+        model, state: state.clone(), images: [run.encoded()?], questions: sprint_questions(goal),
     })?
-    let .Choice { choice, .. } = find_answer(reply, "next_action")? else { fail wrong_answer("next_action") }
-    let .Box { rect, found, confidence } = find_answer(reply, "next_target")? else { fail wrong_answer("next_target") }
-    let .Text { text, .. } = find_answer(reply, "type_text")? else { fail wrong_answer("type_text") }
-    let typed = text ?? ""
+    let .Choice { choice, confidence, .. } = find_answer(reply, "next_action")? else { fail wrong_answer("next_action") }
     let seen = Judgement {
         goal_done: noul_answer(reply, "goal_done")?,
-        target: JournalBox { label: choice.clone(), rect, found, confidence },
         action: choice,
-        text: if typed.trim().is_empty() { "" } else { typed },
+        action_confidence: confidence,
+        target: JournalBox { label: "", found: 0.0, confidence: 0.0 },
+        from_ultra: model is .Ultra,
     }
-    let boxes: Vec<JournalBox> = if seen.is_aimed() { [seen.target.clone()] } else { [] }
+    let boxes: Vec<JournalBox> = []
+    if seen.is_aimed() {
+        seen.target = match seen.action {
+            "type_into" => box_answer(reply, "type_target")?
+            "drag" => box_answer(reply, "drag_from")?
+            _ => box_answer(reply, "click_target")?
+        }
+        let .Choice { choice: kind, .. } = find_answer(reply, "target_kind")? else { fail wrong_answer("target_kind") }
+        seen.kind = kind
+        boxes.push(seen.target.clone())
+    }
+    if seen.action == "drag" {
+        let end = box_answer(reply, "drag_to")?
+        boxes.push(end.clone())
+        seen.drag_to = .Some(end)
+    }
+    if seen.action == "type_into" {
+        let .Text { text, .. } = find_answer(reply, "type_text")? else { fail wrong_answer("type_text") }
+        let typed = text ?? ""
+        if !typed.trim().is_empty() { seen.text = typed }
+    }
     run.note_decision(reply, boxes, .Some(seen.goal_done))?
     seen
+}
+
+/// What a sprint tells the model of a frame of `size`: its goal, what it typed and what it did. It says nothing about typed
+/// text when there is none, since the model takes the text to type next out of these words.
+priv fn sprint_state(size: (u32, u32), goal: str, typed: Vec<str>, taken: Vec<str>) -> str {
+    let (width, height) = size
+    let already = if typed.is_empty() { "" } else { " Already typed into fields: ${std.text.join(typed, ", ")}." }
+    "A ${width}x$height application window. Goal: $goal.$already ${told_steps(taken)}"
 }
 
 /// The last of the steps `taken`, in words for the model.
@@ -855,29 +1013,47 @@ priv fn told_steps(taken: Vec<str>) -> str {
 }
 
 priv fn Judgement.is_aimed(seen: Judgement) -> bool {
-    seen.action is "click" | "double_click" | "type_into"
+    seen.action is "click" | "double_click" | "type_into" | "drag"
 }
 
-/// The input that the action takes, at `aim` or else in the `middle` of the target. Without a text to type, a field only
-/// gets the focus.
-priv fn Judgement.events(seen: Judgement, aim: Option<Aim>, middle: (f64, f64)) -> Vec<DesktopEvent> fails { ReflexError } {
-    let (x, y) = middle
-    match (seen.action, aim) {
-        ("click", .Some(a)) => [.Click { x: a.x, y: a.y }]
-        ("double_click", .Some(a)) => [.Click { x: a.x, y: a.y, clicks: 2 }]
-        ("type_into", .Some(a)) if seen.text.is_empty() => [.Click { x: a.x, y: a.y }]
-        ("type_into", .Some(a)) => [.Click { x: a.x, y: a.y }, .Type { text: seen.text.clone() }]
-        ("press_enter", _) => [.Key { key: "Return" }]
-        ("scroll_down", _) => [.Scroll { x, y, dx: 0.0, dy: SCROLL_STEP }]
-        ("scroll_up", _) => [.Scroll { x, y, dx: 0.0, dy: -SCROLL_STEP }]
+/// The input that the action takes, at `aims` or else in the `middle` of the target. A text replaces what the field holds,
+/// but without a text the field only gets the focus.
+priv fn Judgement.events(seen: Judgement, aims: Vec<Aim>, middle: (f64, f64)) -> Vec<DesktopEvent> fails { ReflexError } {
+    let (x, y) = if aims.is_empty() { middle } else { (aims[0].x, aims[0].y) }
+    match seen.action {
+        "click" => [.Click { x, y }]
+        "double_click" => [.Click { x, y, clicks: 2 }]
+        "drag" if aims.len() == 2 => [.Drag { x1: x, y1: y, x2: aims[1].x, y2: aims[1].y }]
+        "type_into" if seen.text.is_empty() => [.Click { x, y }]
+        "type_into" => [.Click { x, y }, .Key { key: "a", mods: ["Ctrl"] }, .Key { key: "BackSpace" }, .Type { text: seen.text.clone() }]
+        "press_enter" => [.Key { key: "Return" }]
+        "press_escape" => [.Key { key: "Escape" }]
+        "press_tab" => [.Key { key: "Tab" }]
+        "scroll_down" => [.Scroll { x, y, dx: 0.0, dy: SCROLL_STEP }]
+        "scroll_up" => [.Scroll { x, y, dx: 0.0, dy: -SCROLL_STEP }]
         _ => fail .Decider { err: .Decode { detail: "there is no action '${seen.action}'" } }
     }
 }
 
-/// The action in a few words for people and for the next decision.
-priv fn Judgement.describe(seen: Judgement, aim: Option<Aim>) -> str {
-    let what = if seen.action == "type_into" && !seen.text.is_empty() { "type_into '${seen.text}'" } else { seen.action.clone() }
-    if aim is .Some(a) { "$what (${a.x.to_i64()}, ${a.y.to_i64()})" } else { what }
+/// The action in a few words for people and for the next decision, with where `aims` are on a frame of `size`.
+priv fn Judgement.describe(seen: Judgement, aims: Vec<Aim>, size: (u32, u32)) -> str {
+    if aims.is_empty() {
+        return seen.action.clone()
+    }
+    let what = if seen.text.is_empty() { seen.action.clone() } else { "${seen.action} '${seen.text}' ->" }
+    "$what ${seen.kind} at ${std.text.join([zone_of(a, size) for a in aims], " -> ")}"
+}
+
+/// Which of [[ZONES]] the point of `aim` is in, on a frame of `size`.
+priv fn zone_of(aim: Aim, size: (u32, u32)) -> str {
+    let (width, height) = size
+    ZONES[third_of(aim.y, height) * 3 + third_of(aim.x, width)].clone()
+}
+
+/// Which third of `length` the pixel `at` is in, from 0 to 2.
+priv fn third_of(at: f64, length: u32) -> u64 {
+    let third = length.to_f64() / 3.0
+    if at < third { 0 } else if at < 2.0 * third { 1 } else { 2 }
 }
 
 /// `p` from 0 to 1 with two decimal places.
@@ -1304,35 +1480,55 @@ priv fn condition_question(name: str, condition: str) -> NamedQuestion {
     }
 }
 
-/// What a sprint asks about every frame.
+/// What a sprint asks about every frame, all in one decision. Each action has its own questions about its targets, and those
+/// for the other actions are asked for nothing.
 priv fn sprint_questions(goal: str) -> Vec<NamedQuestion> {
     [
         NamedQuestion {
             name: "goal_done",
             question: .Noul {
-                instructions: "Has the user's goal been completely achieved and is the final result visibly shown on screen? Goal: $goal",
+                instructions: "Are ALL requirements of the user's goal visibly satisfied on screen right now? Goal: $goal",
+                true_criteria: .Some(
+                    "Every requested action, setting, filter, computation, or visual change in the goal is visibly complete and the final result is clearly shown on screen.",
+                ),
+                false_criteria: .Some(
+                    "Any part of the goal is still missing, a blocking banner/dialog/error is shown, a form is unsubmitted, or results are still loading.",
+                ),
             },
         },
         NamedQuestion {
             name: "next_action",
             question: .Choice {
-                instructions: "Which single UI action makes the best immediate next step toward the goal: $goal?",
-                options: [ChoiceOption { name: name.clone(), description: about.clone() } for (name, about) in SPRINT_ACTIONS],
+                instructions: "Which single UI action is the best immediate next step toward the goal? Goal: $goal\nRules:\n- ${std.text.join([r.clone() for r in SPRINT_RULES], "\n- ")}",
+                options: options_of(SPRINT_ACTIONS),
             },
         },
-        NamedQuestion {
-            name: "next_target",
-            question: .Box {
-                instructions: "The single UI element (button, input field, menu item, cell, icon, or link) to act on next to achieve the goal: $goal",
-            },
-        },
+        sprint_box("click_target", "The single UI element to click or double-click next to advance the goal: $goal"),
+        sprint_box("type_target", "The single editable text input field, search box, or combobox to type the next needed value into for the goal: $goal"),
         NamedQuestion {
             name: "type_text",
             question: .Text {
-                instructions: "If the next action is typing text into a field, extract the exact short text string from the goal to type now.",
+                instructions: "Extract the exact short substring from Goal in the state to type into the input field now. Do not repeat values already listed under Already typed unless re-entering after no change.",
+            },
+        },
+        sprint_box("drag_from", "If the next action is a drag: the single starting element or first corner cell where pressing begins, for the goal: $goal"),
+        sprint_box("drag_to", "If the next action is a drag: the single ending element or opposite corner cell where releasing finishes, for the goal: $goal"),
+        NamedQuestion {
+            name: "target_kind",
+            question: .Choice {
+                instructions: "What kind of UI element does the immediate next action toward the goal target? Goal: $goal",
+                options: options_of(TARGET_KINDS),
             },
         },
     ]
+}
+
+priv fn sprint_box(name: str, instructions: str) -> NamedQuestion {
+    NamedQuestion { name: name.clone(), question: .Box { instructions: instructions.clone() } }
+}
+
+priv fn options_of(named: [(str, str)]) -> Vec<ChoiceOption> {
+    [ChoiceOption { name: name.clone(), description: about.clone() } for (name, about) in named]
 }
 
 priv fn find_answer(reply: DecideResponse, name: str) -> Answer fails { ReflexError } {
@@ -1351,6 +1547,12 @@ priv fn wrong_answer(name: str) -> ReflexError {
 priv fn noul_answer(reply: DecideResponse, name: str) -> f64 fails { ReflexError } {
     let .Noul { prob } = find_answer(reply, name)? else { fail wrong_answer(name) }
     prob
+}
+
+/// The box that answers `name`, labelled with that.
+priv fn box_answer(reply: DecideResponse, name: str) -> JournalBox fails { ReflexError } {
+    let .Box { rect, found, confidence } = find_answer(reply, name)? else { fail wrong_answer(name) }
+    JournalBox { label: name.clone(), rect, found, confidence }
 }
 
 // Frames.

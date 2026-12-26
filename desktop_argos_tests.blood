@@ -400,6 +400,46 @@ test "desktop argos: damage told too coarsely is compared by the pixels" {
     }
 }
 
+/// All pixels of `r`.
+priv fn pixels_of(r: Rect) -> Vec<(u64, u64)> {
+    [((r.x.to_u32() + i % r.width).to_u64(), (r.y.to_u32() + i / r.width).to_u64()) for i in 0u32..r.width * r.height]
+}
+
+test "desktop argos: a caret that blinks in the target is noise, and nothing else there is" {
+    provide { std.sys.Clock.Test } {
+        let all: Vec<Rect> = [Rect { x: -4, y: -2, width: 100, height: 100 }]
+        let rebased: Vec<str> = ["damage 7 10", press_call(11)]
+        let looked: Vec<str> = ["damage 7 10", "frame 7 true", press_call(11)]
+        let cases: Vec<(u32, u32, bool)> = [
+            (1, 19, true), (2, 24, true), (1, 8, true), (4, 16, true),
+            (1, 1, false), (1, 7, false), (3, 11, false), (4, 15, false), (5, 20, false), (10, 19, false), (19, 1, false),
+        ]
+        for (width, height, is_noise) in cases {
+            let shown = Rect { x: 70, y: 55, width, height }
+            let fresh = repainted(11, pixels_of(shown))
+            // Told by the damage, which counts from the root surface, and by the pixels.
+            let told: Vec<Rect> = [Rect { x: 66, y: 53, width, height }]
+            let (by_damage, asked) = pressed_stale(button_guard([]), told, fresh)?
+            let (by_pixels, asked_all) = pressed_stale(button_guard([]), all, fresh)?
+            if is_noise {
+                assert (by_damage, asked) == (pressed(), rebased.clone())
+                assert (by_pixels, asked_all) == (pressed(), looked.clone())
+            } else {
+                assert by_damage is .Stale { applied: 0, .. } && by_pixels is .Stale { applied: 0, .. }
+            }
+            // Where everything is guarded, not even a caret may blink.
+            for strict in [InputGuard.WholeTarget, InputGuard.Region { rects: [] }] {
+                assert pressed_stale(strict, told, fresh)?.0 is .Stale { applied: 0, .. }
+                assert pressed_stale(strict, all, fresh)?.0 is .Stale { applied: 0, .. }
+            }
+        }
+        // A caret does not excuse another change in the target.
+        let more = pixels_of(Rect { x: 70, y: 55, width: 1, height: 19 })
+        more.push((80, 60))
+        assert pressed_stale(button_guard([]), all, repainted(11, more))?.0 is .Stale { applied: 0, .. }
+    }
+}
+
 test "desktop argos: input rebases once, and a batch cut short never" {
     let again = BatchApplyOutcome.Stale { applied: 0, total: 2, expected_seq: 11, actual_seq: 12 }
     let part = BatchApplyOutcome.Stale { applied: 1, total: 2, expected_seq: 10, actual_seq: 11 }

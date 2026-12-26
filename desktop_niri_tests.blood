@@ -248,6 +248,20 @@ test "desktop niri: noise off the target lets input through, and a change at it 
     }
 }
 
+test "desktop niri: a caret that blinks in the target is noise, and nothing else there is" {
+    provide { std.sys.Clock.Test } {
+        let applied = InputOutcome.Applied { applied: 2, proof: .Checked { gap_us: 0 }, now: tok("niri:947:2") }
+        for (width, height, is_noise) in [(1u32, 19u32, true), (2, 24, true), (1, 1, false), (10, 19, false)] {
+            let area = Rect { x: 70, y: 55, width, height }
+            let after = shown([((70 + i % width).to_u64(), (55 + i / width).to_u64()) for i in 0u32..width * height])
+            let stale = InputOutcome.Stale { applied: 0, changed: [area], now: tok("niri:947:2") }
+            assert pressed_on(button_guard([]), after)? == (if is_noise { applied.clone() } else { stale.clone() }, is_noise)
+            assert pressed_on(.WholeTarget, after)? == (stale.clone(), false)
+            assert pressed_on(.Region { rects: [] }, after)? == (stale, false)
+        }
+    }
+}
+
 test "desktop niri: a whole target must stand still, and nothing is checked without a guard" {
     provide { std.sys.Clock.Test } {
         assert pressed_on(.WholeTarget, shown([]))? == (.Applied { applied: 2, proof: .Checked { gap_us: 0 }, now: tok("niri:947:2") }, true)

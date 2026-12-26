@@ -404,6 +404,11 @@ priv fn padded(r: Rect) -> Rect {
     }
 }
 
+/// Whether `r` is as tall and thin as the caret of a text field, which blinks all the time and moves nothing.
+priv fn is_caret_rect(r: Rect) -> bool {
+    r.width >= 1 && r.width <= 4 && r.height >= 8 && r.height <= 48 && r.height >= r.width * 4
+}
+
 /// The `seq` that input meant for `seq` can go to instead, when all damage since is noise.
 priv fn damage_clears(win_id: u64, seq: u64, actual_seq: u64, place: FramePlace, guarded: GuardedRegion) -> Option<u64>
     needs { ArgosTransport }
@@ -419,7 +424,7 @@ priv fn damage_clears(win_id: u64, seq: u64, actual_seq: u64, place: FramePlace,
         if guarded.ignore.any(|i| rect_holds(i, r)) {
             continue
         }
-        if guarded.rects.is_empty() || guarded.rects.any(|g| rects_meet(g, r)) {
+        if guarded.rects.is_empty() || (!is_caret_rect(r) && guarded.rects.any(|g| rects_meet(g, r))) {
             return .None
         }
         dirty = dirty.saturating_add(r.width.to_u64() * r.height.to_u64())
@@ -427,7 +432,7 @@ priv fn damage_clears(win_id: u64, seq: u64, actual_seq: u64, place: FramePlace,
     if dirty.saturating_mul(NOISE_DENOM) <= place.area { .Some(damage.seq) } else { .None }
 }
 
-/// Whether `after` shows what `before` did, but for noise.
+/// Whether `after` shows what `before` did, but for noise. All that differs within the guarded rectangles must be one caret.
 priv fn only_noise(before: RawFrame, after: RawFrame, guarded: GuardedRegion) -> bool {
     if (before.width, before.height, before.origin_x, before.origin_y) != (after.width, after.height, after.origin_x, after.origin_y) {
         return false
@@ -435,6 +440,9 @@ priv fn only_noise(before: RawFrame, after: RawFrame, guarded: GuardedRegion) ->
     let stride = before.width.to_u64() * 4
     let most = before.width.to_u64() * before.height.to_u64() / NOISE_DENOM
     let dirty: u64 = 0
+    // The pixels that differ within the guarded rectangles, and the bounds around them.
+    let in_dirty: u64 = 0
+    let (in_left, in_top, in_right, in_bottom): (u32, u32, u32, u32) = (before.width, before.height, 0, 0)
     for y in 0..before.height {
         let start = y.to_u64() * stride
         let old = before.rgba[start..start + stride]
@@ -452,12 +460,20 @@ priv fn only_noise(before: RawFrame, after: RawFrame, guarded: GuardedRegion) ->
                 continue
             }
             dirty += 1
-            if dirty > most || guarded.rects.is_empty() || guarded.rects.any(|g| rects_meet(g, pixel)) {
+            if dirty > most || guarded.rects.is_empty() {
                 return false
+            }
+            if guarded.rects.any(|g| rects_meet(g, pixel)) {
+                in_dirty += 1
+                in_left = std.num.min(in_left, x)
+                in_top = std.num.min(in_top, y)
+                in_right = std.num.max(in_right, x + 1)
+                in_bottom = std.num.max(in_bottom, y + 1)
             }
         }
     }
-    true
+    in_dirty == 0
+        || is_caret_rect(Rect { x: in_left.to_i32(), y: in_top.to_i32(), width: in_right - in_left, height: in_bottom - in_top })
 }
 
 // The frames kept to compare with.
