@@ -424,8 +424,14 @@ priv fn damage_clears(win_id: u64, seq: u64, actual_seq: u64, place: FramePlace,
         if guarded.ignore.any(|i| rect_holds(i, r)) {
             continue
         }
-        if guarded.rects.is_empty() || (!is_caret_rect(r) && guarded.rects.any(|g| rects_meet(g, r))) {
+        if guarded.rects.is_empty() {
             return .None
+        }
+        if guarded.rects.any(|g| rects_meet(g, r)) {
+            if !is_caret_rect(r) {
+                return .None
+            }
+            continue
         }
         dirty = dirty.saturating_add(r.width.to_u64() * r.height.to_u64())
     }

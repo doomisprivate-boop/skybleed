@@ -458,6 +458,34 @@ test "desktop argos: a caret that blinks in the target is noise, and nothing els
     }
 }
 
+test "desktop argos: a caret in the target of a small window is no part of the noise it may have" {
+    let before = RawFrame { win_id: 7, width: 32, height: 32, origin_x: 0, origin_y: 0, damage_seq: 10, rgba: Vec.filled<u8>(32 * 32 * 4, 20) }
+    let guarded = GuardedRegion { rects: [Rect { x: 16, y: 4, width: 14, height: 24 }], ignore: [] }
+    // 32 of 1024 pixels, where 20 are noise.
+    let caret = Rect { x: 20, y: 8, width: 2, height: 16 }
+    let most = Rect { x: 2, y: 2, width: 5, height: 4 }
+    let cases: Vec<(Vec<Rect>, bool)> = [
+        ([caret], true), ([most], true), ([caret, most], true),
+        // Too much elsewhere, even where it looks like a caret.
+        ([Rect { width: 7, height: 3, ..most }], false), ([caret, Rect { width: 7, height: 3, ..most }], false), ([Rect { x: 4, ..caret }], false),
+        // Few enough pixels, but in the target and no caret.
+        ([Rect { width: 4, height: 4, ..caret }], false), ([caret, Rect { x: 26, y: 10, width: 1, height: 1 }], false),
+    ]
+    for (damage, is_noise) in cases {
+        let after = RawFrame { damage_seq: 11, ..before.clone() }
+        for r in damage {
+            for (x, y) in pixels_of(r) { after.rgba[(y * 32 + x) * 4 + 1] = 250 }
+        }
+        assert only_noise(before, after, guarded) == is_noise
+        let script = SessionScript { frames: [before.clone()], damage: damage.clone(), damage_seq: 11 }
+        provide { std.sys.Clock.Test, ScriptedArgos(script) } {
+            assert damage_clears(7, 10, 11, place_of(before), guarded)? == (if is_noise { Option<u64>.Some(11) } else { .None })
+            let unguarded = GuardedRegion { rects: [], ignore: [] }
+            assert damage_clears(7, 10, 11, place_of(before), unguarded)? == .None
+        }
+    }
+}
+
 test "desktop argos: input rebases once, and a batch cut short never" {
     let again = BatchApplyOutcome.Stale { applied: 0, total: 2, expected_seq: 11, actual_seq: 12 }
     let part = BatchApplyOutcome.Stale { applied: 1, total: 2, expected_seq: 10, actual_seq: 11 }

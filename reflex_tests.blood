@@ -1147,7 +1147,7 @@ test "desktop_do: what the screen shows chooses the step before the model does" 
         (but(look, [showing([("blocking_banner", 0.9), ("loading", 0.9)]), banner, noul("has_actionable_step", 0.0)]), "click at center conf=0.90"),
         (but(look, [showing([("blocking_banner", 0.9)])]), "press_tab"),
         (but(look, [showing([("loading", 0.8)]), noul("has_actionable_step", 0.0)]), "wait"),
-        (but(look, [showing([("loading", 0.79), ("dropdown_open", 0.99)])]), "press_tab"),
+        (but(look, [showing([("loading", 0.79)])]), "press_tab"),
     ]
     for (first, summary) in cases {
         provide { std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50])), ScriptedModel(sprint_of([first.clone(), done()])) } {
@@ -1156,7 +1156,7 @@ test "desktop_do: what the screen shows chooses the step before the model does" 
         }
     }
     assert sprint_questions(Sprint { goal: "g", clauses: [Clause { text: "g" }] }, .Ultra)[3].question is .Choice { multiple: true, options, .. }
-        && options.len() == 4
+        && options.len() == 3
 }
 
 test "desktop_do: an error is answered by its button, then by a reload, and then it ends the sprint" {
@@ -1188,6 +1188,28 @@ test "desktop_do: an error is answered by its button, then by a reload, and then
         ScriptedModel(sprint_of([failed.clone(), failed, done()]))
     } {
         assert desktop_do(goal_of("g"))?.status is .Done && calls_of("act")[1].contains("Click")
+    }
+}
+
+test "desktop_do: what loads again gets longer to show and to stand still than other input" {
+    let retry = NamedAnswer { name: "retry_target", ..found(0, 0.9) }
+    let failed = but(judged(0.0, "press_tab", 0.9, .None), [showing([("error_retry", 0.85)]), retry])
+    let click = judged(0.0, "click", 0.9, .None)
+    // The button, the reload and then an ordinary click, unless the run may take less or the caller asks for more.
+    let cases: Vec<(DesktopDoRequest, Vec<str>)> = [
+        (goal_of("g"), ["700 3500", "700 3500", "100 2500"]),
+        (DesktopDoRequest { budget: ReflexBudget { max_wall_ms: 3000 }, ..goal_of("g") }, ["700 3000", "700 3000", "100 2500"]),
+        (DesktopDoRequest { quiet_ms: 900, ..goal_of("g") }, ["900 3500", "900 3500", "100 2500"]),
+    ]
+    for (req, times) in cases {
+        provide {
+            std.sys.Clock.Test, std.sys.MemFs, DesktopReplay(scene([0, 50, 100, 150]))
+            ScriptedModel(sprint_of([failed.clone(), failed.clone(), click.clone(), done()]))
+        } {
+            let result = desktop_do(req)?
+            assert result.status is .Done && [s.summary.clone() for s in result.steps].slice(1, 3) == ["reload", "click at center conf=0.90"]
+            assert calls_of("settle") == ["settle editor @replay-${i + 1} ${times[i]} []" for i in 0u64..3]
+        }
     }
 }
 

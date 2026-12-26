@@ -45,7 +45,7 @@ nix develop --accept-flake-config -c blood build --opt 3 skybleed.main -o skyble
 
 ## Quickstart (Terminal CLI & MCP)
 
-Default decider routing is hosted `d1.3` -> escalate to `d1.3-ultra` (`LIQUID_API_KEY`). Add `--local` to route Tier 0 through an optional local `LiquidAI/d1-2B` loopback sidecar (`sidecar/sidecar.py`). `desktop.*`-only scripts and direct inputs need no key at all.
+Default decider routing is hosted `d1.3-ultra` for `skybleed do` and hosted `d1.3` -> escalate to `d1.3-ultra` for `run`/`look`/`eval` (`LIQUID_API_KEY`). Add `--local` to route Tier 0 through an optional local `LiquidAI/d1-2B` loopback sidecar (`sidecar/sidecar.py`). `desktop.*`-only scripts and direct inputs need no key at all.
 
 ```sh
 # Print TypeScript declarations for embedded scripts

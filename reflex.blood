@@ -94,6 +94,10 @@ priv const WAIT_TIMEOUT_MS: u64 = 800
 priv const TYPED_QUIET_MS: u64 = 200
 priv const INPUT_QUIET_MS: u64 = 100
 
+/// How long the target must stand still after it was told to load again, which shows late, and how long it gets for that.
+priv const RELOAD_QUIET_MS: u64 = 700
+priv const RELOAD_TIMEOUT_MS: u64 = 3500
+
 /// After how many steps in a row that changed nothing a sprint ends: those with input, and those that only wait.
 priv const MAX_CONSECUTIVE_NO_EFFECT: u32 = 2
 priv const MAX_UNCHANGED_WAITS: u32 = 4
@@ -130,11 +134,10 @@ priv const SPRINT_ACTIONS: [(str, str); 10] = [
 ]
 
 /// What a frame can show that matters whatever the goal is.
-priv const SCREEN_STATES: [(str, str); 4] = [
+priv const SCREEN_STATES: [(str, str); 3] = [
     ("blocking_banner", "A cookie, consent, privacy, or permission screen or overlay blocks access to the app."),
     ("error_retry", "An error message with a Retry or Reload button is visibly shown."),
     ("loading", "Content or results are visibly loading (spinner, progress bar, or skeleton)."),
-    ("dropdown_open", "A dropdown menu, context menu, or autocomplete list is currently open."),
 ]
 
 /// The keyboard shortcuts that mean the same nearly everywhere.
@@ -596,7 +599,6 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
         run.capture(req, step.ignore_rects)?
     }
     let usual = ScriptLimits {}
-    let spent_ms = monotonic_ms().saturating_sub(run.started_ms)
     let kept_calls: u32 = if checked { 1 } else { 0 }
     let ended = run_script(run.run_id, DesktopEvalRequest {
         target: .Some(req.target.clone()),
@@ -604,7 +606,7 @@ priv fn Run.take_script(mut run: Run, req: DesktopRunRequest)
         code: if path is .Some(p) && code.is_empty() { read_script(p)? } else { code },
         args_json,
         limits: ScriptLimits {
-            timeout_ms: std.num.min(usual.timeout_ms, req.budget.max_wall_ms.saturating_sub(spent_ms)),
+            timeout_ms: std.num.min(usual.timeout_ms, run.left_ms(req)),
             max_decider_calls: std.num.min(
                 usual.max_decider_calls, req.budget.max_decider_calls.saturating_sub(run.decider_calls).saturating_sub(kept_calls),
             ),
@@ -666,8 +668,7 @@ priv fn Run.take_wait(mut run: Run, req: DesktopRunRequest, timeout_ms: u64)
     }
     let .Some(frame) = run.frame else { fail .Encode { detail: "no frame from before the wait" } }
     let basis = frame.token.clone()
-    let spent_ms = monotonic_ms().saturating_sub(run.started_ms)
-    let longest_ms = std.num.min(timeout_ms, req.budget.max_wall_ms.saturating_sub(spent_ms))
+    let longest_ms = std.num.min(timeout_ms, run.left_ms(req))
     let (old, before_png) = run.observe(req, basis, req.quiet_ms, longest_ms, step.ignore_rects)?
     run.credit_step(run.at, step.step_id, 0, what)
     run.clock_steps(run.at)
@@ -968,8 +969,7 @@ priv fn Run.pursue(mut run: Run, req: DesktopRunRequest, goal: str, ignore: Vec<
         let longest_ms = req.idle_timeout_ms
         if waits {
             run.check_time(req)?
-            let spent_ms = monotonic_ms().saturating_sub(run.started_ms)
-            longest_ms = std.num.min(WAIT_TIMEOUT_MS, req.budget.max_wall_ms.saturating_sub(spent_ms))
+            longest_ms = std.num.min(WAIT_TIMEOUT_MS, run.left_ms(req))
             run.credit_sprint(step, seen.goal_done, 0, what)
         } else {
             let events = step.events(run.middle()?)?
@@ -986,7 +986,10 @@ priv fn Run.pursue(mut run: Run, req: DesktopRunRequest, goal: str, ignore: Vec<
                 continue
             }
             since = now.clone()
-            if step.target == "retry_target" || step.action == "reload" { sprint.error_attempts += 1 }
+            if step.reloads() {
+                sprint.error_attempts += 1
+                longest_ms = std.num.min(RELOAD_TIMEOUT_MS, run.left_ms(req))
+            }
         }
 
         let (old, before_png) = run.observe(req, since, step.quiet_ms(req.quiet_ms), longest_ms, ignore)?
@@ -1435,8 +1438,14 @@ priv fn Move.events(step: Move, middle: (f64, f64)) -> Vec<DesktopEvent> fails {
     }
 }
 
+/// Whether the step makes the target load again what failed.
+priv fn Move.reloads(step: Move) -> bool { step.action == "reload" || step.target == "retry_target" }
+
 /// How long the target must stand still after the step, when the caller asks for `usual`.
 priv fn Move.quiet_ms(step: Move, usual: u64) -> u64 {
+    if step.reloads() {
+        return std.num.max(usual, RELOAD_QUIET_MS)
+    }
     match step.action {
         "wait" => usual
         "type_into" => std.num.max(usual, TYPED_QUIET_MS)
@@ -1565,6 +1574,11 @@ priv fn Run.check_time(run: Run, req: DesktopRunRequest) needs { std.sys.Clock }
     if monotonic_ms().saturating_sub(run.started_ms) >= req.budget.max_wall_ms {
         fail Halt { status: .BudgetExhausted, reason: "the ${req.budget.max_wall_ms} ms are over" }
     }
+}
+
+/// How much of the time that the run may take is left.
+priv fn Run.left_ms(run: Run, req: DesktopRunRequest) -> u64 needs { std.sys.Clock } {
+    req.budget.max_wall_ms.saturating_sub(monotonic_ms().saturating_sub(run.started_ms))
 }
 
 /// Fails unless the budget has room for another decision.
