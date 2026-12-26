@@ -301,7 +301,7 @@ priv fn changed_since(before: Option<RawFrame>, after: RawFrame, ignore: Vec<Rec
 }
 
 /// The smallest rectangle around all pixels outside of `ignore` that differ, which is everything between frames of
-/// different sizes.
+/// different sizes. A caret that blinks is no change.
 priv fn changed_area(before: RawFrame, after: RawFrame, ignore: Vec<Rect>) -> Option<Rect> {
     if (before.width, before.height) != (after.width, after.height) {
         return .Some(Rect { x: 0, y: 0, width: after.width, height: after.height })
@@ -333,7 +333,8 @@ priv fn changed_area(before: RawFrame, after: RawFrame, ignore: Vec<Rect>) -> Op
     if right == 0 {
         return .None
     }
-    .Some(Rect { x: left.to_i32(), y: top.to_i32(), width: right - left, height: bottom - top })
+    let area = Rect { x: left.to_i32(), y: top.to_i32(), width: right - left, height: bottom - top }
+    if is_caret_rect(area) { .None } else { .Some(area) }
 }
 
 priv fn shot_token(key: str, seq: u64) -> FrameToken {

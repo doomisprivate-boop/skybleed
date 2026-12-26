@@ -63,6 +63,8 @@ pub enum JournalEvent {
         model: str
         boxes: Vec<JournalBox>
         postcond_prob: Option<f64> = .None
+        action: Option<str> = .None
+        action_confidence: Option<f64> = .None
         input_tokens: u64
         cost_usd: f64
         latency_ms: u64

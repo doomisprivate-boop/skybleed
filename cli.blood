@@ -25,6 +25,7 @@ pub fn cli_usage() -> str {
       [--backend argos] --socket PATH, the agent.sock of an argos session
     MODELS is [--model local|small|ultra] [--endpoint URL] [--local-endpoint URL], or --local, which is short for the
     model local at http://127.0.0.1:8712/decisions/v1/systemone unless --local-endpoint tells another place.
+    Without either, do asks the model ultra, and the others ask small.
 
     ID is one that targets lists, such as output:DP-4, niri:12 or win:1. Without --target it is the first one with the
     focus, which in niri is the output, or else the first one. The key of the Liquid API is read from LIQUID_API_KEY. The
@@ -163,7 +164,9 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
         fail invalid("unexpected argument '${words[0]}'")
     }
     // Taken only where they apply, so that they are refused elsewhere.
-    let (access, model) = if name is "look" | "run" | "do" | "eval" | "mcp" { take_models(mut options)? } else { (ModelAccess {}, ModelTier.Small) }
+    let (access, model) = if name is "look" | "run" | "do" | "eval" | "mcp" {
+        take_models(mut options, if name == "do" { .Ultra } else { .Small })?
+    } else { (ModelAccess {}, ModelTier.Small) }
     let command: CliCommand = match name {
         "targets" => .Targets { backend: take_backend(mut options)? }
         "look" => .Look {
@@ -359,15 +362,15 @@ priv fn take_backend(mut options: Map<str, str>) -> BackendChoice fails { Reflex
     }
 }
 
-/// Where the models are, and which one is asked first.
-priv fn take_models(mut options: Map<str, str>) -> (ModelAccess, ModelTier) fails { ReflexError } {
+/// Where the models are, and which one is asked first, which is `usual` unless the options name one.
+priv fn take_models(mut options: Map<str, str>, usual: ModelTier) -> (ModelAccess, ModelTier) fails { ReflexError } {
     let access = ModelAccess {
         endpoint: options.remove("--endpoint") ?? LIQUID_ENDPOINT.clone(),
         local_endpoint: options.remove("--local-endpoint"),
     }
     let named = options.remove("--model")
     if options.remove("--local") is .None {
-        return (access, parse_model(named ?? "small")?)
+        return (access, if named is .Some(n) { parse_model(n)? } else { usual })
     }
     if named is .Some(_) {
         fail invalid("--local names the model already, so leave out --model")

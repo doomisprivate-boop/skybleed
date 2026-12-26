@@ -41,6 +41,13 @@ pub struct DetectedBox {
     pub confidence: f64
 }
 
+/// One extracted passage returned by a `spans` question over `state`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct DetectedSpan {
+    pub text: str
+    pub found: f64
+}
+
 /// One named option in a `choice` question.
 @derive(std.Json, std.Eq, std.Show)
 pub struct ChoiceOption {
@@ -52,10 +59,17 @@ pub struct ChoiceOption {
 @derive(std.Json, std.Eq, std.Show)
 pub enum Question {
     Noul { instructions: str, true_criteria: Option<str> = .None, false_criteria: Option<str> = .None }
-    Choice { instructions: str, options: Vec<ChoiceOption> }
+    Choice {
+        instructions: str
+        options: Vec<ChoiceOption>
+        multiple: bool = false
+        order: bool = false
+        top: Option<u32> = .None
+    }
     Box { instructions: str }
     Boxes { instructions: str, max: u32 = 16 }
     Text { instructions: str }
+    Spans { instructions: str, max: u32 = 16 }
 }
 
 /// A question keyed by its caller-chosen name.
@@ -76,10 +90,17 @@ pub struct ChoiceProb {
 @derive(std.Json, std.Eq, std.Show)
 pub enum Answer {
     Noul { prob: f64 }
-    Choice { choice: str, confidence: f64, probs: Vec<ChoiceProb> }
+    Choice {
+        choice: str = ""
+        confidence: f64 = 0.0
+        probs: Vec<ChoiceProb>
+        choices: Vec<str> = []
+        order: Vec<str> = []
+    }
     Box { rect: Option<NormBox>, found: f64, confidence: f64 }
     Boxes { boxes: Vec<DetectedBox>, count: u32, at_least: bool }
     Text { text: Option<str>, found: f64 }
+    Spans { spans: Vec<DetectedSpan>, count: u32, at_least: bool }
 }
 
 /// A named answer in `DecideResponse`.

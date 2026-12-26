@@ -254,7 +254,9 @@ test "desktop niri: a caret that blinks in the target is noise, and nothing else
         for (width, height, is_noise) in [(1u32, 19u32, true), (2, 24, true), (1, 1, false), (10, 19, false)] {
             let area = Rect { x: 70, y: 55, width, height }
             let after = shown([((70 + i % width).to_u64(), (55 + i / width).to_u64()) for i in 0u32..width * height])
-            let stale = InputOutcome.Stale { applied: 0, changed: [area], now: tok("niri:947:2") }
+            // The frame is not the one meant, though a caret alone is not told of as a change.
+            let changed: Vec<Rect> = if is_noise { [] } else { [area] }
+            let stale = InputOutcome.Stale { applied: 0, changed, now: tok("niri:947:2") }
             assert pressed_on(button_guard([]), after)? == (if is_noise { applied.clone() } else { stale.clone() }, is_noise)
             assert pressed_on(.WholeTarget, after)? == (stale.clone(), false)
             assert pressed_on(.Region { rects: [] }, after)? == (stale, false)
@@ -328,6 +330,34 @@ test "desktop niri: settle waits until nothing but what is ignored moves" {
         assert !Desktop.settle(chrome(), since, 100, 90, [])?.quiet
         assert std.sys.Clock.now() == 90_000_000
         assert !Desktop.settle(chrome(), since, 100, 500, [])?.quiet
+    }
+}
+
+test "desktop niri: settle does not count a caret that blinks as a change" {
+    let caret: Vec<(u64, u64)> = [(30, 40 + i) for i in 0u64..19]
+    // It blinks in every other picture, so waiting for all pixels to stand still would take all the time there is.
+    let blinking: Vec<NiriCapture> = []
+    for _ in 0..20 {
+        blinking.push(shown([]))
+        blinking.push(shown(caret))
+    }
+    provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: blinking }), DesktopNiri } {
+        let since = Desktop.capture(chrome(), true)?.token
+        let settled = Desktop.settle(chrome(), since, 100, 2500, [])?
+        assert settled.quiet && settled.changed_rects.is_empty() && settled.ignored_updates > 0
+        // Nothing changed, so the wait ends with the first look after the grace, which is 900 ms.
+        assert std.sys.Clock.now() == 920_000_000
+    }
+    // Something else that changes too is told of, and so is what is wider than a caret.
+    let more = caret.clone()
+    more.push((60, 70))
+    let wide: Vec<(u64, u64)> = [(30 + i % 10, 40 + i / 10) for i in 0u64..190]
+    for (pixels, area) in [(more, Rect { x: 30, y: 40, width: 31, height: 31 }), (wide, Rect { x: 30, y: 40, width: 10, height: 19 })] {
+        provide { std.sys.Clock.Test, ScriptedNiri(NiriScript { frames: [shown([]), shown(pixels)] }), DesktopNiri } {
+            let since = Desktop.capture(chrome(), true)?.token
+            let settled = Desktop.settle(chrome(), since, 100, 2500, [])?
+            assert settled.quiet && settled.changed_rects == [area]
+        }
     }
 }
 

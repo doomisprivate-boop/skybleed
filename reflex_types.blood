@@ -151,10 +151,10 @@ pub struct DesktopDoRequest {
     pub goal: str
     pub budget: ReflexBudget = ReflexBudget {}
     pub thresholds: ReflexThresholds = ReflexThresholds {}
-    pub default_model: ModelTier = .Small
+    pub default_model: ModelTier = .Ultra
     pub escalate_model: Option<ModelTier> = .Some(.Ultra)
-    pub quiet_ms: u64 = 250
-    pub idle_timeout_ms: u64 = 3000
+    pub quiet_ms: u64 = 120
+    pub idle_timeout_ms: u64 = 2500
     pub include_popups: bool = true
     pub return_frame: ReturnFrameMode = .OnStop
     pub journal_path: Option<str> = .None

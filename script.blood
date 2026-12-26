@@ -284,6 +284,7 @@ priv enum ScriptAnswer {
     Box { @std.Json(rename: "box") rect: Option<ScriptBox>, found: f64, conf: f64, doubt: Option<str> }
     Boxes { boxes: Vec<ScriptBox>, count: u32, at_least: bool }
     Text { text: Option<str>, found: f64 }
+    Spans { spans: Vec<DetectedSpan>, count: u32, at_least: bool }
 }
 
 @derive(std.Json)
@@ -730,7 +731,7 @@ priv fn worth_escalating(asked: NamedQuestion, answers: Vec<NamedAnswer>, limits
 priv fn script_answer(question: Question, answer: Answer, width: f64, height: f64, limits: ReflexThresholds) -> ScriptAnswer {
     match answer {
         .Noul { prob } => .Noul { p: prob, yes: prob >= limits.postcond_min }
-        .Choice { choice, confidence, probs } => {
+        .Choice { choice, confidence, probs, .. } => {
             let by_name: Map<str, f64> = Map.new()
             for p in probs { by_name.insert(p.name.clone(), p.prob) }
             .Choice { choice: choice.clone(), conf: confidence, probs: by_name }
@@ -744,6 +745,7 @@ priv fn script_answer(question: Question, answer: Answer, width: f64, height: f6
             .Boxes { boxes: [pixel_box(b.rect, b.found, b.confidence, width, height) for b in boxes], count, at_least }
         }
         .Text { text, found } => .Text { text: text.clone(), found }
+        .Spans { spans, count, at_least } => .Spans { spans: spans.clone(), count, at_least }
     }
 }
 

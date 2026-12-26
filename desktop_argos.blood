@@ -106,7 +106,7 @@ priv fn no_frames() -> std.sync.Shared<std.sync.Mutex<RecentFrames>> {
     std.sync.Shared.new_mutex(RecentFrames { windows: Map.new() })
 }
 
-/// [[Desktop.settle]] of window `win_id` since `seq`. A window that is quiet because it has not begun to draw gets more time.
+/// [[Desktop.settle]] of window `win_id` since `seq`. A caret that blinks is no change. A window that is quiet because it has not begun to draw gets more time.
 priv fn settle_window(
     recent: std.sync.Shared<std.sync.Mutex<RecentFrames>>,
     win_id: u64,
@@ -142,7 +142,7 @@ priv fn settle_window(
     Settled {
         quiet,
         token: frame_token(win_id, damage.seq),
-        changed_rects: [c for c in changed if !ignore.any(|i| rect_holds(i, c))],
+        changed_rects: [c for c in changed if !ignore.any(|i| rect_holds(i, c)) && !is_caret_rect(c)],
         damage_overflow: damage.overflowed,
         ignored_updates,
     }
@@ -459,8 +459,7 @@ priv fn only_noise(before: RawFrame, after: RawFrame, guarded: GuardedRegion) ->
             if guarded.ignore.any(|i| rects_meet(i, pixel)) {
                 continue
             }
-            dirty += 1
-            if dirty > most || guarded.rects.is_empty() {
+            if guarded.rects.is_empty() {
                 return false
             }
             if guarded.rects.any(|g| rects_meet(g, pixel)) {
@@ -469,6 +468,11 @@ priv fn only_noise(before: RawFrame, after: RawFrame, guarded: GuardedRegion) ->
                 in_top = std.num.min(in_top, y)
                 in_right = std.num.max(in_right, x + 1)
                 in_bottom = std.num.max(in_bottom, y + 1)
+                continue
+            }
+            dirty += 1
+            if dirty > most {
+                return false
             }
         }
     }

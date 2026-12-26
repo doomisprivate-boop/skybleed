@@ -120,6 +120,116 @@ test "decide: a box needs exactly one image, and a request that the API would re
     }
 }
 
+/// The options error_visible, login and done.
+priv fn state_options() -> Vec<ChoiceOption> {
+    [ChoiceOption { name: name.clone(), description: "d" } for name in ["error_visible", "login", "done"]]
+}
+
+/// A request with `question` alone, by the name q.
+priv fn asking(question: Question) -> DecideRequest { DecideRequest { questions: [named("q", question)], ..full_request() } }
+
+/// A reply with `answer` alone, by the name q.
+priv fn replying(answer: str) -> str { "{\"model\":\"m\",\"answers\":{\"q\":$answer},\"usage\":{\"input_tokens\":1,\"cost\":0}}" }
+
+test "decide: several options, an order of them, and passages go out and come back" {
+    let probs: Vec<ChoiceProb> = [
+        ChoiceProb { name: "error_visible", prob: 0.9 }, ChoiceProb { name: "login", prob: 0.25 }, ChoiceProb { name: "done", prob: 0.0 },
+    ]
+    let given = r#""probabilities":{"error_visible":0.9,"login":0.25,"done":0}"#
+    let criteria = r#""criteria":{"error_visible":"d","login":"d","done":"d"}"#
+    let ordered = "{\"type\":\"choice\",\"choice\":\"login\",$given,\"confidence\":0.78,\"order\":[\"login\",\"error_visible\",\"done\"]}"
+    let ranking = Answer.Choice { choice: "login", confidence: 0.78, probs: probs.clone(), order: ["login", "error_visible", "done"] }
+    let cases: Vec<(Question, str, str, Answer)> = [
+        (
+            .Choice { instructions: "i", options: state_options(), multiple: true },
+            "{\"type\":\"choice\",\"instructions\":\"i\",$criteria,\"multiple\":true}",
+            "{\"type\":\"choice\",\"choices\":[\"error_visible\",\"done\"],$given}",
+            .Choice { probs: probs.clone(), choices: ["error_visible", "done"] },
+        ),
+        (
+            .Choice { instructions: "i", options: state_options(), multiple: true },
+            "{\"type\":\"choice\",\"instructions\":\"i\",$criteria,\"multiple\":true}",
+            "{\"type\":\"choice\",\"choices\":[],$given}",
+            .Choice { probs: probs.clone() },
+        ),
+        (
+            .Choice { instructions: "i", options: state_options(), order: true, top: .Some(3) },
+            "{\"type\":\"choice\",\"instructions\":\"i\",$criteria,\"order\":true,\"top\":3}", ordered.clone(), ranking.clone(),
+        ),
+        (
+            .Choice { instructions: "i", options: state_options(), order: true },
+            "{\"type\":\"choice\",\"instructions\":\"i\",$criteria,\"order\":true}", ordered.clone(), ranking,
+        ),
+        // An order that was not asked for is left out.
+        (
+            .Choice { instructions: "i", options: state_options() }, "{\"type\":\"choice\",\"instructions\":\"i\",$criteria}", ordered,
+            .Choice { choice: "login", confidence: 0.78, probs: probs.clone() },
+        ),
+        (
+            .Spans { instructions: "i" }, r#"{"type":"spans","instructions":"i","max":16}"#,
+            r#"{"type":"spans","spans":[{"text":"A-1","span":[3,6],"found":0.99},{"text":"B","span":[9,10],"found":0.5}],"count":2,"at_least":false}"#,
+            .Spans { spans: [DetectedSpan { text: "A-1", found: 0.99 }, DetectedSpan { text: "B", found: 0.5 }], count: 2, at_least: false },
+        ),
+        (
+            .Spans { instructions: "i", max: 64 }, r#"{"type":"spans","instructions":"i","max":64}"#,
+            r#"{"type":"spans","spans":[],"count":0,"at_least":true}"#, .Spans { spans: [], count: 0, at_least: true },
+        ),
+    ]
+    for (question, wire, reply, answer) in cases {
+        provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, replying(reply))), Decider.Liquid("k", LIQUID_ENDPOINT) } {
+            let got = Decider.decide(asking(question))?.answers
+            assert got == [NamedAnswer { name: "q", answer: answer.clone() }]
+            assert std.json.decode<Vec<NamedAnswer>>(std.json.encode(got))? == got
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1 && sent[0].body is .Json { .. }
+            if sent[0].body is .Json { data } { assert data.ends_with("\"questions\":{\"q\":$wire}}") }
+        }
+        assert std.json.decode<Question>(std.json.encode(question))? == question
+    }
+}
+
+test "decide: an order of several options, a top without an order and a bad number of passages are never sent" {
+    let options = state_options()
+    let wrong: Vec<Question> = [
+        .Choice { instructions: "i", options: options.clone(), multiple: true, order: true },
+        .Choice { instructions: "i", options: options.clone(), multiple: true, order: true, top: .Some(2) },
+        .Choice { instructions: "i", options: options.clone(), multiple: true, top: .Some(2) },
+        .Choice { instructions: "i", options: options.clone(), top: .Some(2) },
+        .Choice { instructions: "i", options, order: true, top: .Some(0) },
+        .Spans { instructions: "i", max: 0 },
+        .Spans { instructions: "i", max: 65 },
+    ]
+    provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, FULL_REPLY)), Decider.Liquid("k", LIQUID_ENDPOINT) } {
+        for question in wrong { assert (try Decider.decide(asking(question))) is .Err(.InvalidRequest { .. }) }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "decide: a choice that is no option, is missing or is out of range is a failure, and so is such a passage" {
+    let single = Question.Choice { instructions: "i", options: state_options() }
+    let several = Question.Choice { instructions: "i", options: state_options(), multiple: true }
+    let ordered = Question.Choice { instructions: "i", options: state_options(), order: true }
+    let cases: Vec<(Question, str)> = [
+        (single.clone(), r#"{"type":"choice","choice":"other","probabilities":{},"confidence":0.8}"#),
+        (single.clone(), r#"{"type":"choice","choice":"login","probabilities":{},"confidence":1.1}"#),
+        (single.clone(), r#"{"type":"choice","choice":"login","probabilities":{"login":-1},"confidence":0.8}"#),
+        (single.clone(), r#"{"type":"choice","choice":"login","probabilities":{}}"#),
+        (single, r#"{"type":"choice","choices":["login"],"probabilities":{},"confidence":0.8}"#),
+        (several.clone(), r#"{"type":"choice","choices":["login","other"],"probabilities":{}}"#),
+        (several.clone(), r#"{"type":"choice","choices":["login"],"probabilities":{"login":1.5}}"#),
+        (several, r#"{"type":"choice","choice":"login","probabilities":{},"confidence":0.8}"#),
+        (ordered.clone(), r#"{"type":"choice","choice":"login","probabilities":{},"confidence":0.8,"order":["login","other"]}"#),
+        (ordered, r#"{"type":"choice","choice":"login","probabilities":{},"confidence":0.8}"#),
+        (.Spans { instructions: "i" }, r#"{"type":"spans","spans":[{"text":"a","found":1.5}],"count":1,"at_least":false}"#),
+        (.Spans { instructions: "i" }, r#"{"type":"text","text":"a","found":1}"#),
+    ]
+    for (question, reply) in cases {
+        provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, replying(reply))), Decider.Liquid("k", LIQUID_ENDPOINT) } {
+            assert (try Decider.decide(asking(question))) is .Err(.Decode { .. })
+        }
+    }
+}
+
 test "decide: every failure is told apart, and none tells the key" {
     let refusal = r#"{"error":{"message":"bad key"}}"#
     provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(401, refusal)), Decider.Liquid("secret-key", LIQUID_ENDPOINT) } {
@@ -149,6 +259,50 @@ test "decide: an answer that is missing, of another kind or out of range is a fa
         provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(200, body)), Decider.Liquid("k", LIQUID_ENDPOINT) } {
             let req = DecideRequest { questions: [named("b", .Box { instructions: "x" })], ..full_request() }
             assert (try Decider.decide(req)) is .Err(.Decode { .. })
+        }
+    }
+}
+
+/// The stub below it, which answers with [[FULL_REPLY]] from the second request on.
+priv layer Recovering: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if http.ClientStubCtrl.request_count() == 1 {
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: std.bytes.of_str(FULL_REPLY) }))
+        }
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "decide: what the server failed on is sent once more after 200 ms, and what it refused is not" {
+    let failing: Vec<http.StubReply> = [
+        .Err { kind: .Transport { detail: "reset" } }, .Ok { status: 500 }, .Ok { status: 503 }, .Ok { status: 599 },
+    ]
+    for reply in failing {
+        let config = http.ClientStubConfig { default_reply: .Some(reply.clone()) }
+        provide { std.sys.Clock.Test, http.Client.Stub(config.clone()), Recovering, Decider.Liquid("k", LIQUID_ENDPOINT) } {
+            let answered = Decider.decide(full_request())?
+            assert answered.answers.len() == 7 && answered.latency_ms == 200
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2 && sent[0].body == sent[1].body && sent[1].headers.get("Authorization") == .Some("Bearer k")
+        }
+        // The second failure is the last one.
+        provide { std.sys.Clock.Test, http.Client.Stub(config), Decider.Liquid("k", LIQUID_ENDPOINT) } {
+            let status: u16 = if reply is .Ok { status, .. } { status } else { 0 }
+            assert (try Decider.decide(full_request())) is .Err(.Http { status: told, .. }) && told == status
+            assert http.ClientStubCtrl.request_count() == 2 && std.sys.Clock.now() == 200_000_000
+        }
+    }
+    for status in [400u16, 401, 408, 429, 499] {
+        provide { std.sys.Clock.Test, http.Client.Stub(stub_replying(status, "")), Recovering, Decider.Liquid("k", LIQUID_ENDPOINT) } {
+            assert (try Decider.decide(full_request())) is .Err(.Http { .. })
+            assert http.ClientStubCtrl.request_count() == 1 && std.sys.Clock.now() == 0
         }
     }
 }

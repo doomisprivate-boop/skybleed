@@ -7,6 +7,12 @@ pub const LIQUID_ENDPOINT: str = "https://api.liquid.ai/decisions/v1/systemone"
 /// Phase 0 measured at most 1.1 s for a decision, so a much longer one is lost.
 priv const LIQUID_TIMEOUT_MS: u64 = 20_000
 
+/// How long to wait before a request that got no answer, or that the server failed on, is sent once more.
+priv const RETRY_AFTER_MS: i64 = 200
+
+/// The most passages that one question may ask for.
+priv const MAX_SPANS: u32 = 64
+
 /// How much of a refusal's body goes into an error.
 priv const MAX_ERROR_DETAIL: u64 = 512
 
@@ -24,10 +30,17 @@ priv struct WireRequest {
 @std.Json(tag: "type", rename_all: "lowercase")
 priv enum WireQuestion {
     Noul { instructions: str, @std.Json(omit_empty: true) criteria: Option<WireNoulCriteria> }
-    Choice { instructions: str, criteria: Map<str, str> }
+    Choice {
+        instructions: str
+        criteria: Map<str, str>
+        @std.Json(omit_empty: true) multiple: Option<bool>
+        @std.Json(omit_empty: true) order: Option<bool>
+        @std.Json(omit_empty: true) top: Option<u32>
+    }
     Box { instructions: str }
     Boxes { instructions: str, max: u32 }
     Text { instructions: str }
+    Spans { instructions: str, max: u32 }
 }
 
 /// What yes and no mean.
@@ -50,10 +63,24 @@ priv struct WireResponse {
 @std.Json(tag: "type", rename_all: "lowercase")
 priv enum WireAnswer {
     Noul { noul: f64 }
-    Choice { choice: str, confidence: f64, probabilities: Map<str, f64> }
+    /// A question for several options is answered with `choices` alone, and any other with `choice` and `confidence`.
+    Choice {
+        choice: Option<str> = .None
+        confidence: Option<f64> = .None
+        probabilities: Map<str, f64>
+        choices: Option<Vec<str>> = .None
+        order: Option<Vec<str>> = .None
+    }
     Box { @std.Json(rename: "box") rect: Option<NormBox>, found: f64, confidence: f64 }
     Boxes { boxes: Vec<WireDetectedBox>, count: u32, at_least: bool }
     Text { text: Option<str>, found: f64 }
+    Spans { spans: Vec<WireDetectedSpan>, count: u32, at_least: bool }
+}
+
+@derive(std.Json)
+priv struct WireDetectedSpan {
+    text: str
+    found: f64
 }
 
 @derive(Copy, std.Json)
@@ -75,8 +102,8 @@ pub fn liquid_api_key_from_env() -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var_non_empty("LIQUID_API_KEY")
 }
 
-/// Asks `endpoint` with `api_key`, which only a server on this computer can do without. Every failure is reported, and no
-/// request is sent twice.
+/// Asks `endpoint` with `api_key`, which only a server on this computer can do without. A
+/// request without an answer, or with a status from 500 to 599, is sent once more, and then every failure is reported.
 pub layer Decider.Liquid(api_key: str, endpoint: str): Decider needs { http.Client, std.sys.Clock } {
     fn decide(req: DecideRequest) -> DecideResponse fails { DeciderError } { ask_endpoint(endpoint, api_key, req)? }
 }
@@ -112,16 +139,31 @@ priv fn ask_endpoint(endpoint: str, api_key: str, req: DecideRequest) -> DecideR
         }),
     }
     let asked_ns = std.sys.Clock.now()
-    let reply = http.Client.post(endpoint, .Json { data: move body }, options) catch {
+    let answered = post_once(endpoint, body, options) catch {
+        DeciderError.Http { status, .. } if is_transient(status) => {
+            std.sys.Clock.sleep(std.time.Duration { ns: RETRY_AFTER_MS * 1_000_000 })
+            post_once(endpoint, body, options)?
+        }
+        e => fail e
+    }
+    let latency_ms = std.sys.Clock.now().saturating_sub(asked_ns) / 1_000_000
+    decode_decide_response(req.questions, answered, latency_ms)?
+}
+
+/// The body of the answer to one request. Anything but success fails.
+priv fn post_once(endpoint: str, body: str, options: http.RequestOptions) -> Vec<u8> needs { http.Client } fails { DeciderError } {
+    let reply = http.Client.post(endpoint, .Json { data: body.clone() }, options) catch {
         // Status 0: there was no answer. The description names no header, so the key stays out of it.
         e => fail .Http { status: e.status() ?? 0, detail: e.describe() }
     }
-    let latency_ms = std.sys.Clock.now().saturating_sub(asked_ns) / 1_000_000
     if !reply.is_ok() {
         fail .Http { status: reply.status, detail: excerpt(std.text.from_utf8_lossy(reply.bytes())) }
     }
-    decode_decide_response(req.questions, reply.bytes(), latency_ms)?
+    reply.bytes().to_vec()
 }
+
+/// Whether the same request may do better next time. One that the server refused does not.
+priv fn is_transient(status: u16) -> bool { status == 0 || (status >= 500 && status <= 599) }
 
 /// Whether `endpoint` is plain HTTP to this computer.
 priv fn is_loopback(endpoint: str) -> bool {
@@ -155,6 +197,18 @@ priv fn check_decide_request(req: DecideRequest) fails { DeciderError } {
                 detail: "question '${asked.name}' asks for a box, which needs exactly one image, not ${req.images.len()}",
             }
         }
+        match asked.question {
+            .Choice { multiple, order, .. } if multiple && order => {
+                fail .InvalidRequest { detail: "question '${asked.name}' asks for several options, which have no order" }
+            }
+            .Choice { order, top: .Some(top), .. } if !order || top == 0 => {
+                fail .InvalidRequest { detail: "question '${asked.name}' asks for the top $top, which needs an order and at least 1" }
+            }
+            .Spans { max, .. } if max == 0 || max > MAX_SPANS => {
+                fail .InvalidRequest { detail: "question '${asked.name}' asks for $max spans, not 1 to $MAX_SPANS" }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -183,16 +237,22 @@ priv fn wire_question(question: Question) -> WireQuestion {
             }
             .Noul { instructions: instructions.clone(), criteria }
         }
-        .Choice { instructions, options } => {
+        .Choice { instructions, options, multiple, order, top } => {
             let criteria: Map<str, str> = Map.new()
             for option in options {
                 criteria.insert(option.name.clone(), option.description.clone())
             }
-            .Choice { instructions: instructions.clone(), criteria }
+            .Choice {
+                instructions: instructions.clone(), criteria,
+                multiple: if multiple { .Some(true) } else { .None },
+                order: if order { .Some(true) } else { .None },
+                top,
+            }
         }
         .Box { instructions } => .Box { instructions: instructions.clone() }
         .Boxes { instructions, max } => .Boxes { instructions: instructions.clone(), max }
         .Text { instructions } => .Text { instructions: instructions.clone() }
+        .Spans { instructions, max } => .Spans { instructions: instructions.clone(), max }
     }
 }
 
@@ -222,15 +282,25 @@ priv fn read_answer(asked: NamedQuestion, given: WireAnswer) -> Answer fails { D
     let name = asked.name.clone()
     match (asked.question, given) {
         (.Noul { .. }, .Noul { noul }) => .Noul { prob: probability(name, noul)? }
-        (.Choice { options, .. }, .Choice { choice, confidence, probabilities }) => {
-            if options.find_index({ o => o.name == choice }) is .None {
-                fail .Decode { detail: "'$name' chose '$choice', which is no option" }
-            }
+        (.Choice { options, multiple, order: ordered, .. }, .Choice { choice, confidence, probabilities, choices, order }) => {
             let probs: Vec<ChoiceProb> = []
             for (option, prob) in probabilities.entries() {
                 probs.push(ChoiceProb { name: option.clone(), prob: probability(name, prob)? })
             }
-            .Choice { choice: choice.clone(), confidence: probability(name, confidence)?, probs }
+            if multiple {
+                let .Some(several) = choices else { fail .Decode { detail: "'$name' has no choices" } }
+                return .Choice { probs, choices: known_options(name, options, several)? }
+            }
+            let .Some(one) = choice else { fail .Decode { detail: "'$name' has no choice" } }
+            let .Some(sure) = confidence else { fail .Decode { detail: "'$name' has no confidence" } }
+            let ranked: Vec<str> = []
+            if ordered {
+                let .Some(told) = order else { fail .Decode { detail: "'$name' has no order" } }
+                ranked = known_options(name, options, told)?
+            }
+            .Choice {
+                choice: known_options(name, options, [one.clone()])?[0].clone(), confidence: probability(name, sure)?, probs, order: ranked,
+            }
         }
         (.Box { .. }, .Box { rect, found, confidence }) => {
             if rect is .Some(r) {
@@ -249,8 +319,21 @@ priv fn read_answer(asked: NamedQuestion, given: WireAnswer) -> Answer fails { D
             .Boxes { boxes: detected, count, at_least }
         }
         (.Text { .. }, .Text { text, found }) => .Text { text: text.clone(), found: probability(name, found)? }
+        (.Spans { .. }, .Spans { spans, count, at_least }) => {
+            .Spans { spans: [DetectedSpan { text: s.text.clone(), found: probability(name, s.found)? } for s in spans], count, at_least }
+        }
         _ => fail .Decode { detail: "the answer to '$name' is of another type" }
     }
+}
+
+/// `chosen`, once all of it is known to be among `options`.
+priv fn known_options(name: str, options: Vec<ChoiceOption>, chosen: Vec<str>) -> Vec<str> fails { DeciderError } {
+    for choice in chosen {
+        if !options.any(|o| o.name == choice) {
+            fail .Decode { detail: "'$name' chose '$choice', which is no option" }
+        }
+    }
+    chosen.clone()
 }
 
 priv fn probability(name: str, value: f64) -> f64 fails { DeciderError } {

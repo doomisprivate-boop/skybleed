@@ -116,7 +116,12 @@ test "cli: run takes plain steps, do takes a goal, and neither needs a target" {
     }
     assert parse_cli_args(["do", "--socket", "/s", "Find a flight"])? == .Do {
         backend: argos_at("/s"), access: ModelAccess {}, target: .None, goal: "Find a flight", budget: ReflexBudget {}, journal: .None,
-        model: .Small, escalate: .Some(.Ultra), return_frame: .OnStop,
+        model: .Ultra, escalate: .Some(.Ultra), return_frame: .OnStop,
+    }
+    let named: Vec<(Vec<str>, ModelTier)> = [(["--model", "small"], .Small), (["--model=ultra"], .Ultra), (["--local"], .Local)]
+    for (options, wanted) in named {
+        let asked: Option<ModelTier> = if parse_cli_args(args_of(["do", "g"], options))? is .Do { model, .. } { .Some(model) } else { .None }
+        assert asked == .Some(wanted)
     }
     let all = [
         "do", "--socket", "/s", "--target", "win:7", "--max-steps", "20", "--journal", "/j", "--model", "local", "--escalate", "none",
