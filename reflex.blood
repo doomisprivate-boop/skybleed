@@ -742,12 +742,7 @@ priv fn Run.observe(
     needs { Desktop, std.sys.Clock, std.sys.Fs }
     fails { ReflexError }
 {
-    let settled = Desktop.settle(req.target, now, quiet_ms, timeout_ms, ignore) catch { e => fail .Desktop { err: e } }
-    run.note(.SettledObserved {
-        run_id: run.run_id.clone(), step_index: run.at.to_u32(), quiet: settled.quiet, token: settled.token.clone(),
-        changed_rects: settled.changed_rects.clone(), damage_overflow: settled.damage_overflow,
-        ignored_updates: settled.ignored_updates, timestamp_ms: wall_ms(),
-    })?
+    let settled = run.settle(req, now, quiet_ms, timeout_ms, ignore)?
     run.changed_rects = settled.changed_rects.clone()
     run.overflowed = settled.damage_overflow
 
@@ -757,6 +752,20 @@ priv fn Run.observe(
     run.capture(req, ignore)?
     run.clock_steps(run.at)
     (move old, move before_png)
+}
+
+/// Waits up to `timeout_ms` until the target stands still for `quiet_ms` after `now`, and writes down what it saw.
+priv fn Run.settle(run: Run, req: DesktopRunRequest, now: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled
+    needs { Desktop, std.sys.Clock, std.sys.Fs }
+    fails { ReflexError }
+{
+    let settled = Desktop.settle(req.target, now, quiet_ms, timeout_ms, ignore) catch { e => fail .Desktop { err: e } }
+    run.note(.SettledObserved {
+        run_id: run.run_id.clone(), step_index: run.at.to_u32(), quiet: settled.quiet, token: settled.token.clone(),
+        changed_rects: settled.changed_rects.clone(), damage_overflow: settled.damage_overflow,
+        ignored_updates: settled.ignored_updates, timestamp_ms: wall_ms(),
+    })?
+    settled
 }
 
 /// Finds what the steps from the one at hand to `end` aim at, and applies their input to the target as it was then. When
@@ -982,6 +991,10 @@ priv fn Run.pursue(mut run: Run, req: DesktopRunRequest, goal: str, ignore: Vec<
             }
             let .Applied { now, .. } = outcome else {
                 run.check_retries(req, retries)?
+                if outcome is .Stale { now: changed, .. } {
+                    // A page that still loads would only change again while the model looks at it.
+                    let _ = run.settle(req, changed, req.quiet_ms, std.num.min(req.idle_timeout_ms, run.left_ms(req)), ignore)?
+                }
                 retries += 1
                 continue
             }

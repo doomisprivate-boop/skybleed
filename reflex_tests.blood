@@ -1616,6 +1616,10 @@ test "desktop_do: a target that changed first is judged again, and one that is g
     } {
         let result = desktop_do(goal_of("g"))?
         assert result.status is .Done && (result.completed_steps, result.decider_calls) == (1, 5) && calls_of("act")[2].contains("@f2 ")
+        // Each retry looks again only once the target stands still after what it changed to.
+        let order = [c.split(" ")[0].clone() for c in ReplaySpy.snapshot().calls]
+        assert std.text.join(order, " ") == "capture act settle capture act settle capture act settle capture"
+        assert calls_of("settle").slice(0, 2) == ["settle editor @n 120 2500 []" for _ in 0..2]
     }
     let cases: Vec<(ActFault, u32, RunStopStatus, u64)> = [
         (stale.clone(), 0, .StaleExhausted, 0),
@@ -1629,7 +1633,7 @@ test "desktop_do: a target that changed first is judged again, and one that is g
         } {
             let result = desktop_do(DesktopDoRequest { budget: ReflexBudget { max_stale_retries }, ..goal_of("g") })?
             assert result.status == status && result.events_applied == applied && calls_of("act").len() == 1 && result.completed_steps == 0
-            assert result.steps.len() == applied
+            assert result.steps.len() == applied && calls_of("settle").is_empty()
         }
     }
 }
