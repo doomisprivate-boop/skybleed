@@ -5,17 +5,18 @@
 
 Blood-native MCP & CLI desktop reflex runner powered by Liquid AI decision models (`d1.3-ultra` default for `do`, `d1.3` -> `d1.3-ultra` escalation for `run`/`eval`/`mcp`, `d1.3` default for `look` with `--model ultra`/`--local` override, plus optional local `LiquidAI/d1-2B` CUDA loopback sidecar) and an embedded pure-Blood [PsychoScript](https://github.com/anomalyco/psychoscript) TypeScript VM.
 
-Part of the pure-Blood Wayland desktop stack: [**`bwl`**](https://github.com/ribelo/bwl) (pure-Blood Wayland protocol/compositor) -> [**`argos`**](https://github.com/ribelo/argos) (headless virtual Wayland WM per agent) or **`niri`** (physical Wayland desktop via `bwl` bindings) -> **`skybleed`** (fast visual reflex executor + in-process TypeScript automation) -> **`bleed`** (planned scrollable tiling Wayland compositor).
+Part of the pure-Blood Wayland desktop stack: [**`bwl`**](https://github.com/ribelo/bwl) (pure-Blood Wayland protocol/compositor) -> [**`argos`**](https://github.com/ribelo/argos) (headless virtual Wayland WM per agent) or **`niri`** (physical Wayland desktop via `bwl` bindings) -> **`skybleed`** (fast visual reflex executor + in-process TypeScript automation) -> **`bleed`** (scrollable tiling Wayland compositor with isolated agent Worlds, driven through `--backend bleed`).
 
-Status: **experimental**. Built and tested with Blood `0.0.23` on `x86_64` Linux (220 memory-scrubbed native tests, 0 `skybleed` lint findings). Release binary is **~8.0 MB**, linking only `libc.so.6` and `libm.so.6` (pure-Blood HTTPS/TLS 1.3, Wayland screencopy + virtual pointer/keyboard client, PNG encoder, JSON-RPC, MCP stdio, `SCM_RIGHTS` memfd frame reader, embedded PsychoScript VM, zero `unsafe` in `skybleed`, zero internal LLM planner, zero Python/GPU deps in the binary).
+Status: **experimental**. Built and tested with Blood `0.0.23` on `x86_64` Linux (225 memory-scrubbed native tests, 0 `skybleed` lint findings). Release binary is **~8.0 MB**, linking only `libc.so.6` and `libm.so.6` (pure-Blood HTTPS/TLS 1.3, Wayland screencopy + virtual pointer/keyboard client, PNG encoder, JSON-RPC, MCP stdio, `SCM_RIGHTS` memfd frame reader, embedded PsychoScript VM, zero `unsafe` in `skybleed`, zero internal LLM planner, zero Python/GPU deps in the binary).
 
 ## Why
 
 - **Pure reflex runner + embedded TypeScript, zero internal LLM planner:** your calling agent (Codex, Claude Code, OpenCode, Mr. Robot) or your terminal is the planner. `skybleed` executes grounded visual step bursts (`run`), deterministic async waits (`wait` / `repeat`), continuous paced `Path` strokes, in-process TypeScript scripts (`eval` / `desktop_eval`, or pinned `script` steps inside `desktop_run`), and autonomous pure-`d1` goal loops (`do`) over `service Desktop`.
 - **Zero-`d1` direct execution out of the box:** `Decider` initializes lazily. Scripts that only call `desktop.*` (and direct coordinate/key/path commands) run with **no `LIQUID_API_KEY`**, no local sidecar, and zero model calls (~0.25 ms warm script startup in MCP, ~1 µs cached host call).
-- **Two first-class pure-Blood `service Desktop` backends** (zero `grim`, zero `wtype`, zero `uinput`, zero `libwayland`, zero DOM/CDP scrapers, zero backend identifiers in `reflex*.blood` / `script*.blood`):
+- **Three first-class pure-Blood `service Desktop` backends** (zero `grim`, zero `wtype`, zero `uinput`, zero `libwayland`, zero DOM/CDP scrapers, zero backend identifiers in `reflex*.blood` / `script*.blood`):
   - **`DesktopArgos` (`--backend argos`):** direct `agent.sock` + `SCM_RIGHTS` memfd, atomic `expect_seq` + `input_batch`, `damage_rects` + exact pixel-diff rebase for Chromium `wl_shm`.
   - **`DesktopNiri` (`--backend niri`):** direct `$NIRI_SOCKET` JSON IPC + pure-Blood Wayland client over `bwl` (`zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1` v2 per-output `motion_absolute` with HiDPI scaling, `zwp_virtual_keyboard_manager_v1` with `bwl.MINIMAL_XKB_KEYMAP`, plus click-to-key and chord-to-key focus pacing for Electron/CEF/Chromium).
+  - **`Desktop.Bleed` (`--backend bleed`):** JSON-RPC over the control socket of a `bleed` World (human or agent) + sealed `SCM_RIGHTS` memfd frames, atomic `input_batch` with region guard, margin and ignore masks, window-local points for windows that are unfocused or anywhere on the output, compositor-side pacing, scroll, and `handoff` that asks the human in the `bleed` HUD.
   - **`DesktopReplay`:** deterministic fault-injecting test layer + cap-keyed conformance suite (`skybleed conformance`).
 - **Pure-`d1` autonomous goal loop (`skybleed do`):** decomposes plain-English goals into clauses via `Spans`, runs batched atomic `noul` state probes + typed `choice` actions + region crop-zoom on dense UIs + 2-image post-condition latching, supports `super+d` launcher chords, and tolerates blinking carets and animated side panels (up to 33% out-of-guard damage outside the target rect).
 - **Speed & anti-stupidity guards:**
@@ -104,12 +105,13 @@ skybleed conformance --backend niri
 #   desktop_targets, desktop_look, desktop_run, desktop_eval, desktop_handoff
 skybleed mcp --backend argos --socket "$XDG_RUNTIME_DIR/argos/demo/agent.sock" --journal run.jsonl
 skybleed mcp --backend niri --journal run.jsonl
+skybleed mcp --backend bleed --bleed-socket "$XDG_RUNTIME_DIR/bleed-agent-1.ctl" --journal run.jsonl
 ```
 
 ## Architecture
 
 Strictly two narrow Blood `service` boundaries + embedded pure-Blood PsychoScript (`vendor/psychoscript`, `caps: []`, zero FFI):
-- `Desktop` (`desktop_types.blood`): `DesktopArgos` (`desktop_argos.blood` over `ArgosTransport`), `DesktopNiri` (`desktop_niri.blood` over `NiriTransport` + `bwl`), `DesktopReplay` (`desktop_replay.blood` fault-injecting test layer + `desktop_conformance.blood`), and future `DesktopBleed`.
+- `Desktop` (`desktop_types.blood`): `DesktopArgos` (`desktop_argos.blood` over `ArgosTransport`), `DesktopNiri` (`desktop_niri.blood` over `NiriTransport` + `bwl`), `DesktopReplay` (`desktop_replay.blood` fault-injecting test layer + `desktop_conformance.blood`), and `Desktop.Bleed` (`desktop_bleed.blood` over `BleedTransport` in `bleed_client.blood`).
 - `Decider` (`decider_types.blood`, `decider.blood`): lazy `Decider.Tiered` routing `Small` (`d1.3`) / `Ultra` (`d1.3-ultra`) / optional `Local` (`d1-2B` loopback sidecar) with `noul`, `choice` (`multiple`/`order`/`top`), `box`, `boxes`, `text`, and `spans`.
 - `reflex.blood` (`reflex_types.blood`): step-burst executor (`desktop_run`), autonomous pure-`d1` goal loop (`desktop_do`), loop detector ring, and freshness guards.
 - `script.blood` (`script_types.blood`): in-process PsychoScript VM exposing `desktop.*` and `d1.*` over `Desktop` + `Decider`.
@@ -117,8 +119,9 @@ Strictly two narrow Blood `service` boundaries + embedded pure-Blood PsychoScrip
 
 ## Known limitations
 
-- Currently ships with Linux `x86_64` Wayland backends (`argos` and `niri`).
+- Currently ships with Linux `x86_64` Wayland backends (`argos`, `bleed` and `niri`).
 - `DesktopNiri` relies on `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`, and `zwp_virtual_keyboard_manager_v1`.
+- `Desktop.Bleed` keeps one guard until the first pause of the input: what the target draws after that may be its answer to the input. A frame of a window with a HiDPI GPU buffer has more pixels than the window has points, and `bleed` does not tell the ratio, so points are right at scale 1 only.
 - Optional local `d1-2B` Tier 0 sidecar (`sidecar/sidecar.py`) requires a CUDA GPU and PyTorch + `transformers`; hosted `d1.3` / `d1.3-ultra` require `LIQUID_API_KEY`.
 
 ## Contributing

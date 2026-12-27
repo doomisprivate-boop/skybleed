@@ -13,6 +13,10 @@ priv fn bleed_socket(explicit: Option<str>) -> str needs { std.sys.Env } fails {
 @derive(Copy, std.Json, std.Eq, std.Show)
 priv struct BleedRect { x: i32, y: i32, w: u32, h: u32 }
 
+priv fn from_bleed_rect(r: BleedRect) -> Rect { Rect { x: r.x, y: r.y, width: r.w, height: r.h } }
+
+priv fn to_bleed_rect(r: Rect) -> BleedRect { BleedRect { x: r.x, y: r.y, w: r.width, h: r.height } }
+
 @derive(std.Json)
 priv struct BleedWindow {
     win_id: u64
@@ -42,6 +46,10 @@ priv enum BleedStep {
     Key { world_id: u64, keycode: u32, pressed: bool }
     PointerMotion { world_id: u64, x: f64, y: f64 }
     PointerButton { world_id: u64, button: u32, pressed: bool }
+    /// Wayland axis distance, in tenths.
+    PointerScroll { world_id: u64, dx_x10: i32, dy_x10: i32 }
+    /// The compositor waits this long before the next step.
+    Pause { world_id: u64, ns: u64 }
     Text { world_id: u64, text: str }
 }
 
@@ -51,16 +59,29 @@ priv struct BleedBatch {
     steps: Vec<BleedStep>
     expect_seq: Option<u64>
     guard_win_id: u64
-    guard_rect: Option<BleedRect>
+    /// Points are window-local, wherever the window lies and on either kind of socket.
+    target_win_id: u64
+    guard_rect: Option<BleedRect> = .None
+    guard_margin: u32 = 0
+    /// Damage that one of these holds entirely is not stale.
+    guard_ignore_rects: Vec<BleedRect> = []
 }
 
 @derive(std.Json)
 priv struct BleedApplied {
+    stale_rects: Vec<BleedRect> = []
+    /// Whole steps only.
     applied: u32
     aborted: bool
     reason: Option<str> = .None
     damage_seq: u64
 }
+
+@derive(std.Json)
+priv struct BleedHandoff { win_id: u64, reason: str }
+
+@derive(Copy, std.Json)
+priv struct BleedHandoffQueued { pending_req_id: u64 }
 
 @derive(Copy, std.Json)
 priv enum BleedWait {
@@ -109,10 +130,19 @@ priv fn bleed_exchange(path: str, method: str, params: str, mut files: Vec<i32>)
     response
 }
 
+/// Codes of `ControlError` in bleed.
+priv const BLEED_PENDING_PERMISSION: i32 = -32001
+priv const BLEED_UNKNOWN_WINDOW: i32 = -32003
+priv const BLEED_BLOCKED_BY_TAKEOVER: i32 = -32004
+priv const BLEED_UNKNOWN_WORLD: i32 = -32007
+
 priv fn bleed_error(e: jsonrpc.RpcError) -> DesktopError {
-    if e.code == -32003 || e.code == -32001 { return .NotFound { detail: e.message.clone() } }
+    if e.code == BLEED_UNKNOWN_WINDOW || e.code == BLEED_UNKNOWN_WORLD { return .NotFound { detail: e.message.clone() } }
+    if e.code == BLEED_PENDING_PERMISSION { return .Unsupported { detail: bleed_permission(e) } }
     .Protocol { detail: "bleed (${e.code}): ${e.message}" }
 }
+
+priv fn bleed_permission(e: jsonrpc.RpcError) -> str { "waiting for the human to allow it: ${e.message}" }
 
 priv fn bleed_call(path: str, method: str, params: str = "{}") -> jsonrpc.Response
     needs { std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }
@@ -131,17 +161,37 @@ priv fn bleed_result<T: std.Json>(response: jsonrpc.Response) -> T fails { Deskt
 @derive(Copy, std.Json)
 priv struct BleedStatus { principal_world_id: u64 }
 
-priv fn bleed_windows(path: str) -> Vec<BleedWindow> needs { BleedTransport } fails { DesktopError } {
+/// The World that the socket speaks for: 1 is the human's.
+priv fn bleed_principal(path: str) -> u64 needs { BleedTransport } fails { DesktopError } {
     let status: BleedStatus = bleed_result(BleedTransport.call(path, "status", "{}")?)?
+    status.principal_world_id
+}
+
+priv fn bleed_windows(path: str) -> Vec<BleedWindow> needs { BleedTransport } fails { DesktopError } {
+    let principal = bleed_principal(path)?
     let windows: Vec<BleedWindow> = bleed_result(BleedTransport.call(path, "windows", "{}")?)?
     // The human socket can address all Worlds. Agent sockets can enumerate metadata
     // for other Worlds, but the compositor refuses input addressed there.
-    if status.principal_world_id != 1 { windows.retain { w => w.world_id == status.principal_world_id } }
+    if principal != 1 { windows.retain { w => w.world_id == principal } }
     windows
 }
 
+/// Whether the kernel refuses to shrink, grow or write the `size` bytes of memfd `raw`: what `F_SEAL_SHRINK`, `F_SEAL_GROW` and
+/// `F_SEAL_WRITE` do. `F_GET_SEALS` itself needs `ffi` in the manifest. The write puts back the byte that is there.
+priv fn bleed_sealed(raw: i32, size: u64) -> bool needs { std.sys.Fs, bwl.ScmSys } fails { std.os.Errno } {
+    let fd = bwl.scm_dup_cloexec(raw)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let first = Vec.filled<u8>(1, 0)
+    bwl.scm_pread_exact(raw, mut first, 0)?
+    let written = try bwl.scm_pwrite_exact(raw, first, 0)
+    written is .Err(std.os.Errno { code }) && code == std.os.EPERM &&
+        is_denied(try std.sys.Fs.truncate(fd, size - 1)) && is_denied(try std.sys.Fs.truncate(fd, size + 1))
+}
+
+priv fn is_denied(done: Result<(), std.sys.IoError>) -> bool { done is .Err(e) && e.kind is .Denied }
+
 priv fn bleed_shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>)
-    needs { std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }
 {
     let files: Vec<i32> = []
     defer close_bleed_files(files)
@@ -156,10 +206,10 @@ priv fn bleed_shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>)
     let rgba = if shot.memfd_attached {
         if files.len() != 1 || shot.bytes_base64.is_some() { fail .Protocol { detail: "expected a single memfd" } }
         let raw = files[0]
-        // The server seals the fd. Read into private storage and verify the exact bytes before use.
-        if (bwl.scm_fd_size(raw) ?? 0) != size {
-            fail .Protocol { detail: "wrong-sized memfd" }
-        }
+        if (bwl.scm_fd_size(raw) ?? 0) != size { fail .Protocol { detail: "wrong-sized memfd" } }
+        let sealed = bleed_sealed(raw, size) catch { e => fail .Io { detail: "memfd shot: errno ${e.code}" } }
+        if !sealed { fail .Protocol { detail: "unsealed memfd" } }
+        // Read into private storage and verify the exact bytes before use.
         let pixels = Vec.filled<u8>(size, 0)
         bwl.scm_pread_exact(raw, mut pixels, 0) catch { _ => fail .Io { detail: "incomplete memfd shot" } }
         pixels
@@ -171,8 +221,8 @@ priv fn bleed_shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>)
     if rgba.len() != size || std.enc.hex_str(std.hash.blake3(rgba)) != shot.blake3_hex {
         fail .Protocol { detail: "shot size or BLAKE3 mismatch" }
     }
-    let token = FrameToken { opaque: "$win_id:${shot.damage_seq}:${shot.blake3_hex}" }
-    let changed = [Rect { x: r.x, y: r.y, width: r.w, height: r.h } for r in shot.damage_rects]
+    let token = bleed_token(win_id, BleedBasis { seq: shot.damage_seq, width: shot.width, height: shot.height })
+    let changed = [from_bleed_rect(r) for r in shot.damage_rects]
     (DesktopFrame { token, width: shot.width, height: shot.height, rgba }, changed)
 }
 
@@ -188,7 +238,7 @@ priv linear enum BleedRequest {
     Shot { path: str, win_id: u64, reply: std.sync.Sink<Result<(DesktopFrame, Vec<Rect>), DesktopError>> }
 }
 
-priv fn serve_bleed_requests(requests: std.sync.Channel<BleedRequest>) needs { std.sys.Net, std.sys.Unix, bwl.ScmSys } {
+priv fn serve_bleed_requests(requests: std.sync.Channel<BleedRequest>) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, bwl.ScmSys } {
     loop {
         let request = requests.recv() catch { std.sync.ChannelClosed { .. } => return }
         match move request {

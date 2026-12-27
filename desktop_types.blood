@@ -1,8 +1,8 @@
 /// Lean, capability-explicit `service Desktop` contract for `skybleed`.
 ///
 /// Shared by `Desktop.Argos` (headless per-agent Wayland WM), `Desktop.Niri` (physical niri session
-/// via `bwl` client bindings), `Desktop.Replay` (deterministic fault-injecting test layer), and
-/// future `Desktop.Bleed`.
+/// via `bwl` client bindings), `Desktop.Bleed` (windows of the `bleed` compositor over its control socket), and
+/// `Desktop.Replay` (deterministic fault-injecting test layer).
 ///
 /// Core executor code depends exclusively on `Desktop` and `DesktopCaps` and never names a backend.
 namespace skybleed
