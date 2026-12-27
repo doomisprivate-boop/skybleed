@@ -272,34 +272,59 @@ bool win_dxgi_try_capture_rect(
     DXGI_OUTDUPL_FRAME_INFO info;
     memset(&info, 0, sizeof(info));
     IDXGIResource *res = NULL;
-    UINT timeout_ms = was_initialized ? 0u : 50u;
-    HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(slot->dupl, timeout_ms, &info, &res);
+    HRESULT hr = DXGI_ERROR_WAIT_TIMEOUT;
 
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        if (was_initialized) {
+    if (!was_initialized) {
+        // First AcquireNextFrame after DuplicateOutput often returns S_OK with LastPresentTime == 0
+        // (an uninitialized black surface). Retry briefly for a real DWM present; otherwise fall back to GDI.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            memset(&info, 0, sizeof(info));
+            res = NULL;
+            UINT wait_ms = (attempt == 0) ? 50u : 25u;
+            hr = IDXGIOutputDuplication_AcquireNextFrame(slot->dupl, wait_ms, &info, &res);
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                ReleaseSRWLockExclusive(&g_dxgi_lock);
+                return false;
+            }
+            if (FAILED(hr) || !res) {
+                dxgi_slot_reset(slot);
+                ReleaseSRWLockExclusive(&g_dxgi_lock);
+                return false;
+            }
+            if (info.LastPresentTime.QuadPart != 0) {
+                break;
+            }
+            IDXGIResource_Release(res);
+            res = NULL;
+            (void)IDXGIOutputDuplication_ReleaseFrame(slot->dupl);
+            hr = DXGI_ERROR_WAIT_TIMEOUT;
+        }
+        if (hr != S_OK || !res) {
+            ReleaseSRWLockExclusive(&g_dxgi_lock);
+            return false;
+        }
+    } else {
+        hr = IDXGIOutputDuplication_AcquireNextFrame(slot->dupl, 0u, &info, &res);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             crop_rgba_from_monitor(slot, rel_x, rel_y, width, height, out_rgba);
             if (out_dirty_count) *out_dirty_count = 0u;
             ReleaseSRWLockExclusive(&g_dxgi_lock);
             return true;
         }
-        ReleaseSRWLockExclusive(&g_dxgi_lock);
-        return false;
-    }
-
-    if (FAILED(hr) || !res) {
-        dxgi_slot_reset(slot);
-        ReleaseSRWLockExclusive(&g_dxgi_lock);
-        return false;
-    }
-
-    // Cursor-only update (zero desktop present): skip GPU CopyResource + CPU swizzle.
-    if (was_initialized && info.LastPresentTime.QuadPart == 0) {
-        IDXGIResource_Release(res);
-        (void)IDXGIOutputDuplication_ReleaseFrame(slot->dupl);
-        crop_rgba_from_monitor(slot, rel_x, rel_y, width, height, out_rgba);
-        if (out_dirty_count) *out_dirty_count = 0u;
-        ReleaseSRWLockExclusive(&g_dxgi_lock);
-        return true;
+        if (FAILED(hr) || !res) {
+            dxgi_slot_reset(slot);
+            ReleaseSRWLockExclusive(&g_dxgi_lock);
+            return false;
+        }
+        // Cursor-only update (zero desktop present): skip GPU CopyResource + CPU swizzle.
+        if (info.LastPresentTime.QuadPart == 0) {
+            IDXGIResource_Release(res);
+            (void)IDXGIOutputDuplication_ReleaseFrame(slot->dupl);
+            crop_rgba_from_monitor(slot, rel_x, rel_y, width, height, out_rgba);
+            if (out_dirty_count) *out_dirty_count = 0u;
+            ReleaseSRWLockExclusive(&g_dxgi_lock);
+            return true;
+        }
     }
 
     uint32_t dirty_count = 0u;
