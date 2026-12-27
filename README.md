@@ -121,7 +121,7 @@ Strictly two narrow Blood `service` boundaries + embedded pure-Blood PsychoScrip
 
 - Currently ships with Linux `x86_64` Wayland backends (`argos`, `bleed` and `niri`).
 - `DesktopNiri` relies on `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`, and `zwp_virtual_keyboard_manager_v1`.
-- `Desktop.Bleed` keeps one guard until the first pause of the input: what the target draws after that may be its answer to the input. A frame of a window with a HiDPI GPU buffer has more pixels than the window has points, and `bleed` does not tell the ratio, so points are right at scale 1 only.
+- `Desktop.Bleed` checks freshness until the first pause of the input: what the target draws after that may be its answer to the input. A held gesture (`Drag`, `Path`) contains pauses, so its guard covers the move to the start point and is dropped before the press. So redraws that the gesture itself causes during the hold do not abort it before the release. Changes from elsewhere during the hold go unchecked too. A frame of a window with a HiDPI GPU buffer has more pixels than the window has points, and `bleed` does not tell the ratio, so points are right at scale 1 only.
 - Optional local `d1-2B` Tier 0 sidecar (`sidecar/sidecar.py`) requires a CUDA GPU and PyTorch + `transformers`; hosted `d1.3` / `d1.3-ultra` require `LIQUID_API_KEY`.
 
 ## Contributing

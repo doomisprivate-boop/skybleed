@@ -203,25 +203,20 @@ priv fn bleed_shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>)
     if shot.format != "rgba8" || size == 0 || size > BLEED_REPLY_LIMIT || shot.width.to_u64() * 4 != shot.stride.to_u64() {
         fail .Protocol { detail: "invalid RGBA8 dimensions or format" }
     }
-    let rgba = if shot.memfd_attached {
-        if files.len() != 1 || shot.bytes_base64.is_some() { fail .Protocol { detail: "expected a single memfd" } }
-        let raw = files[0]
-        if (bwl.scm_fd_size(raw) ?? 0) != size { fail .Protocol { detail: "wrong-sized memfd" } }
-        let sealed = bleed_sealed(raw, size) catch { e => fail .Io { detail: "memfd shot: errno ${e.code}" } }
-        if !sealed { fail .Protocol { detail: "unsealed memfd" } }
-        // Read into private storage and verify the exact bytes before use.
-        let pixels = Vec.filled<u8>(size, 0)
-        bwl.scm_pread_exact(raw, mut pixels, 0) catch { _ => fail .Io { detail: "incomplete memfd shot" } }
-        pixels
-    } else {
-        let .Some(encoded) = shot.bytes_base64 else { fail .Protocol { detail: "missing shot pixels" } }
-        if !files.is_empty() { fail .Protocol { detail: "unexpected attachment" } }
-        std.enc.base64_decode_vec(encoded, .Standard) catch { _ => fail .Protocol { detail: "invalid base64 shot" } }
+    // The request names memfd_rgba8, so pixels in the reply itself are no answer to it.
+    if !shot.memfd_attached { fail .Protocol { detail: "bleed sent no memfd for a memfd_rgba8 shot" } }
+    if files.len() != 1 || shot.bytes_base64.is_some() { fail .Protocol { detail: "expected a single memfd" } }
+    let raw = files[0]
+    if (bwl.scm_fd_size(raw) ?? 0) != size { fail .Protocol { detail: "wrong-sized memfd" } }
+    let sealed = bleed_sealed(raw, size) catch { e => fail .Io { detail: "memfd shot: errno ${e.code}" } }
+    if !sealed { fail .Protocol { detail: "unsealed memfd" } }
+    // Read into private storage and verify the exact bytes before use.
+    let rgba = Vec.filled<u8>(size, 0)
+    bwl.scm_pread_exact(raw, mut rgba, 0) catch { _ => fail .Io { detail: "incomplete memfd shot" } }
+    if std.enc.hex_str(std.hash.blake3(rgba)) != shot.blake3_hex {
+        fail .Protocol { detail: "shot BLAKE3 mismatch" }
     }
-    if rgba.len() != size || std.enc.hex_str(std.hash.blake3(rgba)) != shot.blake3_hex {
-        fail .Protocol { detail: "shot size or BLAKE3 mismatch" }
-    }
-    let token = bleed_token(win_id, BleedBasis { seq: shot.damage_seq, width: shot.width, height: shot.height })
+    let token = bleed_token(win_id, shot.damage_seq)
     let changed = [from_bleed_rect(r) for r in shot.damage_rects]
     (DesktopFrame { token, width: shot.width, height: shot.height, rgba }, changed)
 }

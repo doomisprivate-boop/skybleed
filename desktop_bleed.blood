@@ -21,7 +21,7 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
 
     fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
         let win_id = bleed_id(target)?
-        let since_seq = bleed_basis(win_id, since)?.seq
+        let since_seq = bleed_seq(win_id, since)?
         let wait: BleedWait = if quiet_ms == 0 { .WaitDamage { win_id, since_seq, timeout_ms } }
             else { .WaitIdle { win_id, quiet_ms, timeout_ms } }
         let result: BleedWaited = bleed_result(BleedTransport.call(socket_path, "wait", std.json.encode(wait))?)?
@@ -32,7 +32,7 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
         }
         // wait gives only the sequence. shot gives the most recent commit, not the entire damage history.
         let (frame, rects) = BleedTransport.shot(socket_path, win_id)?
-        let seq = bleed_basis(win_id, frame.token)?.seq
+        let seq = bleed_seq(win_id, frame.token)?
         let overflow = seq != since_seq + 1 || rects.is_empty()
         let damage: Vec<Rect> = if overflow { [Rect { x: 0, y: 0, width: frame.width, height: frame.height }] } else { rects }
         let changed = [r for r in damage if !ignore.any(|mask| rect_holds(mask, r))]
@@ -43,18 +43,17 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
 
     fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
         let win_id = bleed_id(target)?
-        let from = bleed_basis(win_id, basis)?
+        let seq = bleed_seq(win_id, basis)?
         let world_id = bleed_window(socket_path, win_id)?.world_id
         let plan = bleed_plan(world_id, events)?
         let proof: FreshnessProof = if guard is .None { .Unchecked } else { .Atomic }
         if plan.steps.is_empty() { return .Applied { applied: 0, proof, now: basis.clone() } }
-        let seq = from.seq
         let sent: u64 = 0
         // bleed checks the guard before every step. What the target draws in a pause answers the input before it.
         for end in [if guard is .None { 0 } else { plan.lead }, plan.steps.len()] {
             if end == sent { continue }
             let batch = BleedBatch { world_id, steps: plan.steps.slice(sent, end), guard_win_id: win_id, target_win_id: win_id, expect_seq: .None }
-            if sent == 0 { bleed_guard(mut batch, from, guard) }
+            if sent == 0 { bleed_guard(mut batch, seq, guard) }
             let response = BleedTransport.call(socket_path, "input_batch", std.json.encode(batch))?
             if response.error() is .Some(e) {
                 let applied = whole_events(plan, sent)
@@ -73,11 +72,10 @@ pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
             sent += count
             seq = result.damage_seq
             if result.aborted {
-                let now = bleed_token(win_id, BleedBasis { seq, ..from })
-                return bleed_aborted(result, whole_events(plan, sent), now)
+                return bleed_aborted(result, whole_events(plan, sent), bleed_token(win_id, seq))
             }
         }
-        .Applied { applied: events.len(), proof, now: bleed_token(win_id, BleedBasis { seq, ..from }) }
+        .Applied { applied: events.len(), proof, now: bleed_token(win_id, seq) }
     }
 
     fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } {
@@ -105,36 +103,27 @@ priv fn bleed_window(path: str, win_id: u64) -> BleedWindow needs { BleedTranspo
     fail .NotFound { detail: "unknown window $win_id" }
 }
 
-/// What a token tells: how much damage its frame holds, and how large the frame is in pixels.
-@derive(Copy)
-priv struct BleedBasis { seq: u64, width: u32, height: u32 }
+/// Names the damage of the window up to `seq`, as a token of [[DesktopArgos]] does. It tells no size: input may resize the
+/// window, and the answer to a batch gives only the new `seq`.
+priv fn bleed_token(win_id: u64, seq: u64) -> FrameToken { FrameToken { opaque: "bleed:$win_id:$seq" } }
 
-priv fn bleed_token(win_id: u64, basis: BleedBasis) -> FrameToken {
-    FrameToken { opaque: "$win_id:${basis.seq}:${basis.width}x${basis.height}" }
-}
-
-priv fn bleed_basis(win_id: u64, token: FrameToken) -> BleedBasis fails { DesktopError } {
+priv fn bleed_seq(win_id: u64, token: FrameToken) -> u64 fails { DesktopError } {
     let parts = token.opaque.split(":")
-    let size = if parts.len() == 3 && parts[0] == "$win_id" { parts[2].split("x") } else { [] }
-    if size.len() != 2 { fail .InvalidToken { detail: "expected a frame of $win_id" } }
-    let (seq, width, height) = try {
-        (std.num.parse_u64(parts[1])?, std.num.parse_u64(size[0])?, std.num.parse_u64(size[1])?)
-    } catch { _ => fail .InvalidToken { detail: "invalid frame of $win_id" } }
-    let most = std.u32.MAX.to_u64()
-    if width == 0 || height == 0 || width > most || height > most { fail .InvalidToken { detail: "invalid frame size of $win_id" } }
-    BleedBasis { seq, width: width.to_u32(), height: height.to_u32() }
+    if parts.len() != 3 || parts[0] != "bleed" || parts[1] != "$win_id" { fail .InvalidToken { detail: "expected a frame of $win_id" } }
+    std.num.parse_u64(parts[2]) catch { _ => fail .InvalidToken { detail: "invalid frame of $win_id" } }
 }
 
 /// Puts `guard` on `batch`. bleed takes one guarded rectangle, so the room between several is ignored instead.
-priv fn bleed_guard(mut batch: BleedBatch, basis: BleedBasis, guard: InputGuard) {
+/// The whole target goes without a rectangle: any damage since `seq` is stale then, however large the window is by now.
+priv fn bleed_guard(mut batch: BleedBatch, seq: u64, guard: InputGuard) {
     if guard is .None { return }
     let guarded: Vec<Rect> = []
     if guard is .Region { rects, ignore } {
         guarded = [Rect { width: std.num.max(r.width, 1), height: std.num.max(r.height, 1), ..r } for r in rects]
         batch.guard_ignore_rects = [to_bleed_rect(r) for r in ignore]
     }
-    if guarded.is_empty() { guarded.push(Rect { x: 0, y: 0, width: basis.width, height: basis.height }) }
-    batch.expect_seq = .Some(basis.seq)
+    batch.expect_seq = .Some(seq)
+    if guarded.is_empty() { return }
     batch.guard_margin = GUARD_MARGIN.to_u32()
     if guarded.len() == 1 {
         batch.guard_rect = .Some(to_bleed_rect(guarded[0]))
