@@ -1,0 +1,43 @@
+name: Windows (DesktopWin)
+
+on:
+  push:
+    branches: [main, feat/desktop-win]
+    paths:
+      - "win/**"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "win/**"
+      - ".github/workflows/windows.yml"
+
+jobs:
+  desktop-win:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: win
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          eol: lf
+
+      - uses: doomisprivate-boop/setup-blood@v1
+        with:
+          version: "0.0.24"
+
+      - name: Check & Lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Native & Memory-Scrubbed Tests
+        run: |
+          blood test
+          $env:BLOOD_RT_SCRUB = "1"
+          $env:BLOOD_RT_NOCACHE = "1"
+          blood test
+
+      - name: Build Release Binary
+        run: blood build --opt 2 skybleed_win.main -o skybleed_win.exe
