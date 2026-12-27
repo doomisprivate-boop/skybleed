@@ -1,0 +1,166 @@
+/// AF_UNIX fixtures use real SCM_RIGHTS, including an attached fd on a fragmented line.
+namespace skybleed
+
+@derive(std.Json)
+priv struct TestBleedRequest { method: str, id: u64, jsonrpc: str }
+
+@derive(std.Json)
+priv struct TestBleedBatch { params: BleedBatch }
+
+priv struct TestBleedLog {
+    batches: Vec<BleedBatch> = []
+    handoff: bool = false
+    action: bool = false
+    waited_damage: bool = false
+}
+
+priv fn test_bleed_pixels() -> Vec<u8> { [1, 2, 3, 255, 4, 5, 6, 255] }
+
+priv fn serve_test_bleed(listener: std.os.Fd) -> TestBleedLog
+    needs { std.sys.Net, std.sys.Unix, bwl.ScmSys } fails { std.sys.IoError, std.os.Errno, std.json.Bad }
+{
+    let log = TestBleedLog {}
+    let pixels = test_bleed_pixels()
+    let memfd = bwl.memfd_from_bytes(c"skybleed-test", pixels.view_of(), true)?
+    defer std.sys.Net.close_quiet(move memfd)
+    let seq: u64 = 10
+    let shots: u64 = 0
+    loop {
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let got = std.bytes.Bytes.new()
+        while !(got.to_str() ?? "").ends_with("\n") {
+            if std.sys.Net.recv_upto(peer, mut got, 4096)? == 0 { return log }
+        }
+        let raw = got.to_str() ?? ""
+        let req = std.json.decode<TestBleedRequest>(raw)?
+        assert req.id == 1 && req.jsonrpc == "2.0"
+        let attached = false
+        let result = match req.method {
+            "status" => r#"{"principal_world_id":2}"#
+            "windows" => r#"[{"win_id":6,"world_id":1,"client_id":12,"rect":{"x":0,"y":0,"w":4,"h":1},"title":"human","app_id":"foot","focused":true},{"win_id":7,"world_id":2,"client_id":42,"rect":{"x":9,"y":8,"w":2,"h":1},"title":"agent","app_id":"foot","focused":true}]"#
+            "shot" => {
+                if raw.contains("\"win_id\":99") {
+                    std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32003,\"message\":\"unknown window 99\"}}\n")?
+                    continue
+                }
+                assert raw.contains(r#""Window":{"win_id":7}"#) && raw.contains("memfd_rgba8")
+                shots += 1
+                attached = shots != 2
+                std.json.encode(BleedShot { width: 2, height: 1, stride: 8, format: "rgba8", damage_seq: seq,
+                    damage_rects: [BleedRect { x: 1, y: 0, w: 1, h: 1 }], memfd_attached: attached,
+                    bytes_base64: if attached { .None } else { .Some(std.enc.base64_str(pixels, .Standard)) },
+                    blake3_hex: std.enc.hex_str(std.hash.blake3(pixels)) })
+            }
+            "wait" => {
+                if raw.contains("WaitDamage") { log.waited_damage = true; seq += 1 }
+                else { assert raw.contains("WaitIdle") }
+                std.json.encode(BleedWaited { satisfied: true, win_id: .Some(7), damage_seq: seq })
+            }
+            "input_batch" => {
+                let batch = std.json.decode<TestBleedBatch>(raw)?.params
+                assert batch.world_id == 2 && batch.guard_win_id == 7
+                let answer = BleedApplied { applied: batch.steps.len().to_u32(), aborted: false, damage_seq: seq }
+                log.batches.push(batch)
+                match log.batches.len() {
+                    4 => {
+                        seq += 1
+                        std.json.encode(BleedApplied { applied: 3, aborted: true, reason: .Some("stale"), damage_seq: seq })
+                    }
+                    5 => {
+                        std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32004,\"message\":\"blocked\",\"data\":{\"BlockedByTakeover\":{\"client_id\":42}}}}\n")?
+                        continue
+                    }
+                    6 => std.json.encode(BleedApplied { applied: 1, aborted: true, reason: .Some("target changed"), damage_seq: seq })
+                    _ => std.json.encode(answer)
+                }
+            }
+            "takeover" => { log.handoff = raw.contains("\"client_id\":42"); "null" }
+            "action" => { log.action = raw.contains("ToggleOverview"); "null" }
+            _ => { assert false; "null" }
+        }
+        let wire = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":$result}\n"
+        if attached {
+            std.sys.Net.send(peer, "{")?
+            let sent = bwl.scm_send_raw(peer.borrow().raw_fd(), std.bytes.of_str(wire[1..wire.len()]), [memfd.borrow().raw_fd()])?
+            assert sent == wire.len() - 1
+        } else { std.sys.Net.send(peer, wire)? }
+    }
+}
+
+priv fn exercise_bleed(path: str) needs { Desktop, BleedTransport } fails { DesktopError } {
+    let target = TargetId { value: "7" }
+    verify_desktop_conformance(target)?
+    assert Desktop.targets()?.len() == 1
+    let frame = Desktop.capture(target, true)?
+    assert frame.rgba == test_bleed_pixels() && frame.token.opaque == "7:10:${std.enc.hex_str(std.hash.blake3(frame.rgba))}"
+    let unknown = TargetId { value: "99" }
+    assert (try Desktop.capture(unknown, false)) is .Err(.NotFound { .. })
+    let wrong = FrameToken { opaque: "6:10:${std.enc.hex_str(std.hash.blake3(frame.rgba))}" }
+    assert (try Desktop.act(target, wrong, [], .None)) is .Err(.InvalidToken { .. })
+    assert (try Desktop.settle(target, wrong, 1, 10, [])) is .Err(.InvalidToken { .. })
+    let mask = Rect { x: 1, y: 0, width: 1, height: 1 }
+    let settled = Desktop.settle(target, frame.token, 0, 100, [mask])?
+    assert settled.quiet && settled.changed_rects.is_empty() && settled.ignored_updates == 1
+    assert settled.token.opaque.starts_with("7:11:")
+    let events: Vec<DesktopEvent> = [
+        .Click { x: 1.0, y: 0.0, button: "right" },
+        .Drag { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0, steps: 2 },
+        .Path { points: [Pt { x: 0.0, y: 0.0 }, Pt { x: 1.0, y: 0.0 }] },
+        .Key { key: "a", mods: ["Ctrl"] }, .Type { text: "ł" },
+    ]
+    let guard: InputGuard = .Region { rects: [mask, Rect { x: -1, y: -2, width: 1, height: 1 }] }
+    assert Desktop.act(target, settled.token, events, guard)? is .Applied { applied: 5, proof: .Atomic, .. }
+    let stale = Desktop.act(target, settled.token, events, .WholeTarget)?
+    assert stale is .Stale { applied: 1, changed, now } && changed == [mask] && now.opaque.starts_with("7:12:")
+    assert Desktop.act(target, settled.token, events, .None)? is .Locked { applied: 0, .. }
+    assert Desktop.act(target, settled.token, events, .None)? is .TargetLost { applied: 1, .. }
+    assert Desktop.handoff(target, "manual")?
+    let _ = BleedTransport.call(path, "action", r#"{"action":"ToggleOverview"}"#)?
+}
+
+@timeout(ms: 20000)
+test "bleed: Desktop conformance via SCM_RIGHTS, batch guards, partial stale, takeover and base64" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bwl.ScmSys } {
+        let dir = std.r#test.TempDir.with_prefix("bleed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ctl")
+        let listener = std.sys.Unix.listen(path, 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let requests = std.sync.Channel.new<BleedRequest>(1)
+        defer requests.close_drain({ move item => discard_bleed_request(move item) })
+        let log = scope {
+            let server = fork { serve_test_bleed(listener) catch {
+                std.sys.IoError { kind, .. } => fail DesktopError.Io { detail: kind.message() }
+                std.os.Errno { code } => fail DesktopError.Io { detail: "sendmsg errno $code" }
+                e => fail DesktopError.Protocol { detail: e.format() }
+            } }
+            let worker = fork { serve_bleed_requests(requests) }
+            let result = provide { BleedTransportLive(requests), Desktop.Bleed(path) } { try exercise_bleed(path) }
+            requests.close()
+            worker.join_ok()
+            match move (try std.sys.Unix.connect(path)) {
+                .Ok(fd) => std.sys.Net.close_quiet(move fd)
+                .Err(_) => assert false
+            }
+            let seen = server.join()?
+            result?
+            seen
+        }
+        assert log.handoff && log.action && log.waited_damage && log.batches.len() == 6
+        assert log.batches[0].expect_seq.is_none() && log.batches[0].guard_rect.is_none()
+        assert log.batches[1].expect_seq == .Some(10)
+        assert log.batches[2].guard_rect == .Some(BleedRect { x: -1, y: -2, w: 3, h: 3 })
+        assert log.batches[3].guard_rect == .Some(BleedRect { x: 0, y: 0, w: 2, h: 1 })
+        let steps = log.batches[2].steps
+        assert steps.len() == 17
+        assert steps[1] == .PointerButton { world_id: 2, button: 273, pressed: true }
+        assert steps[5] == .PointerMotion { world_id: 2, x: 0.5, y: 0.0 }
+        assert steps[9] == .PointerButton { world_id: 2, button: 272, pressed: true }
+        assert steps[11] == .PointerButton { world_id: 2, button: 272, pressed: false }
+        assert steps[12] == .Key { world_id: 2, keycode: 29, pressed: true }
+        assert steps[13] == .Key { world_id: 2, keycode: 30, pressed: true }
+        assert steps[15] == .Key { world_id: 2, keycode: 29, pressed: false }
+        assert steps[16] == .Text { world_id: 2, text: "ł" }
+    }
+}

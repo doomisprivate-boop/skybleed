@@ -1,0 +1,239 @@
+/// One JSON-RPC request per AF_UNIX connection to the chosen World.
+namespace skybleed
+
+priv const BLEED_REPLY_LIMIT: u64 = 67_108_864
+
+priv fn bleed_socket(explicit: Option<str>) -> str needs { std.sys.Env } fails { DesktopError } {
+    if explicit is .Some(path) { return path.clone() }
+    if std.sys.Env.var("BLEED_SOCKET") is .Some(path) && !path.is_empty() { return path.clone() }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() { return std.path.join(dir, "bleed-ctl.sock") }
+    fail .Io { detail: "set BLEED_SOCKET or XDG_RUNTIME_DIR, or pass --bleed-socket" }
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+priv struct BleedRect { x: i32, y: i32, w: u32, h: u32 }
+
+@derive(std.Json)
+priv struct BleedWindow {
+    win_id: u64
+    world_id: u64
+    client_id: u64
+    rect: BleedRect
+    app_id: str
+    title: str
+    focused: bool
+}
+
+@derive(std.Json)
+priv struct BleedShot {
+    width: u32
+    height: u32
+    stride: u32
+    format: str
+    blake3_hex: str
+    damage_seq: u64
+    damage_rects: Vec<BleedRect> = []
+    memfd_attached: bool = false
+    bytes_base64: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv enum BleedStep {
+    Key { world_id: u64, keycode: u32, pressed: bool }
+    PointerMotion { world_id: u64, x: f64, y: f64 }
+    PointerButton { world_id: u64, button: u32, pressed: bool }
+    Text { world_id: u64, text: str }
+}
+
+@derive(std.Json)
+priv struct BleedBatch {
+    world_id: u64
+    steps: Vec<BleedStep>
+    expect_seq: Option<u64>
+    guard_win_id: u64
+    guard_rect: Option<BleedRect>
+}
+
+@derive(std.Json)
+priv struct BleedApplied {
+    applied: u32
+    aborted: bool
+    reason: Option<str> = .None
+    damage_seq: u64
+}
+
+@derive(Copy, std.Json)
+priv enum BleedWait {
+    WaitIdle { win_id: u64, quiet_ms: u64, timeout_ms: u64 }
+    WaitDamage { win_id: u64, since_seq: u64, timeout_ms: u64 }
+}
+
+@derive(Copy, std.Json)
+priv struct BleedWaited { satisfied: bool, win_id: Option<u64>, damage_seq: u64 }
+
+priv fn close_bleed_files(files: Vec<i32>) needs { std.sys.Net } {
+    for raw in files { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// Keep ownership of any attachments with the caller, even on a truncated or malformed reply.
+priv fn bleed_exchange(path: str, method: str, params: str, mut files: Vec<i32>) -> jsonrpc.Response
+    needs { std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }
+{
+    let fd = std.sys.Unix.connect(path) catch { e => fail .Io { detail: "bleed '$path': ${e.kind.message()}" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = jsonrpc.Request { id: .Int { value: 1 }, method: method.clone(), params: .Some(params.clone()) }
+    let line = jsonrpc.encode_request(req) catch { e => fail .Protocol { detail: e.message.clone() } }
+    std.sys.Net.send(fd, "$line\n") catch { e => fail .Io { detail: "send '$method': ${e.kind.message()}" } }
+    let buf = Vec.filled<u8>(65_536, 0)
+    let arrived = Vec.filled<i32>(bwl.SCM_MAX_FDS, -1)
+    let reply = std.bytes.Bytes.new()
+    loop {
+        let got = bwl.scm_recv_raw(fd.borrow().raw_fd(), mut buf, mut arrived) catch {
+            e => fail .Io { detail: "recvmsg '$method': errno ${e.code}" }
+        }
+        for i in 0..got.fds { files.push(arrived[i]) }
+        if got.bytes == 0 { fail .Io { detail: "bleed closed during '$method'" } }
+        if reply.len() + got.bytes > BLEED_REPLY_LIMIT || files.len() > 1 || (method != "shot" && !files.is_empty()) {
+            fail .Protocol { detail: "invalid '$method' envelope" }
+        }
+        let end = std.bytes.find_byte(buf, 0, got.bytes, '\n')
+        reply.push_bytes(buf.view_of()[0..end])
+        if end < got.bytes { break }
+    }
+    let raw = reply.to_str() catch { _ => fail .Protocol { detail: "non-UTF8 '$method' response" } }
+    let limits = jsonrpc.Options.default().with_max_payload_bytes(BLEED_REPLY_LIMIT)
+    let response = try { jsonrpc.parse_response_view_with(raw, limits)?.to_response()? } catch {
+        e => fail .Protocol { detail: e.message.clone() }
+    }
+    if response.id != req.id { fail .Protocol { detail: "wrong '$method' reply id" } }
+    response
+}
+
+priv fn bleed_error(e: jsonrpc.RpcError) -> DesktopError {
+    if e.code == -32003 || e.code == -32001 { return .NotFound { detail: e.message.clone() } }
+    .Protocol { detail: "bleed (${e.code}): ${e.message}" }
+}
+
+priv fn bleed_call(path: str, method: str, params: str = "{}") -> jsonrpc.Response
+    needs { std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }
+{
+    let files: Vec<i32> = []
+    defer close_bleed_files(files)
+    let response = bleed_exchange(path, method, params, mut files)?
+    if method != "input_batch" && response.error() is .Some(e) { fail bleed_error(e) }
+    response
+}
+
+priv fn bleed_result<T: std.Json>(response: jsonrpc.Response) -> T fails { DesktopError } {
+    response.decode_result<T>() catch { e => fail .Protocol { detail: e.message.clone() } }
+}
+
+@derive(Copy, std.Json)
+priv struct BleedStatus { principal_world_id: u64 }
+
+priv fn bleed_windows(path: str) -> Vec<BleedWindow> needs { BleedTransport } fails { DesktopError } {
+    let status: BleedStatus = bleed_result(BleedTransport.call(path, "status", "{}")?)?
+    let windows: Vec<BleedWindow> = bleed_result(BleedTransport.call(path, "windows", "{}")?)?
+    // The human socket can address all Worlds. Agent sockets can enumerate metadata
+    // for other Worlds, but the compositor refuses input addressed there.
+    if status.principal_world_id != 1 { windows.retain { w => w.world_id == status.principal_world_id } }
+    windows
+}
+
+priv fn bleed_shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>)
+    needs { std.sys.Unix, std.sys.Net, bwl.ScmSys } fails { DesktopError }
+{
+    let files: Vec<i32> = []
+    defer close_bleed_files(files)
+    let params = "{\"target\":{\"Window\":{\"win_id\":$win_id}},\"format\":\"memfd_rgba8\"}"
+    let response = bleed_exchange(path, "shot", params, mut files)?
+    if response.error() is .Some(e) { fail bleed_error(e) }
+    let shot: BleedShot = bleed_result(response)?
+    let size = shot.height.to_u64() * shot.stride.to_u64()
+    if shot.format != "rgba8" || size == 0 || size > BLEED_REPLY_LIMIT || shot.width.to_u64() * 4 != shot.stride.to_u64() {
+        fail .Protocol { detail: "invalid RGBA8 dimensions or format" }
+    }
+    let rgba = if shot.memfd_attached {
+        if files.len() != 1 || shot.bytes_base64.is_some() { fail .Protocol { detail: "expected a single memfd" } }
+        let raw = files[0]
+        // The server seals the fd. Read into private storage and verify the exact bytes before use.
+        if (bwl.scm_fd_size(raw) ?? 0) != size {
+            fail .Protocol { detail: "wrong-sized memfd" }
+        }
+        let pixels = Vec.filled<u8>(size, 0)
+        bwl.scm_pread_exact(raw, mut pixels, 0) catch { _ => fail .Io { detail: "incomplete memfd shot" } }
+        pixels
+    } else {
+        let .Some(encoded) = shot.bytes_base64 else { fail .Protocol { detail: "missing shot pixels" } }
+        if !files.is_empty() { fail .Protocol { detail: "unexpected attachment" } }
+        std.enc.base64_decode_vec(encoded, .Standard) catch { _ => fail .Protocol { detail: "invalid base64 shot" } }
+    }
+    if rgba.len() != size || std.enc.hex_str(std.hash.blake3(rgba)) != shot.blake3_hex {
+        fail .Protocol { detail: "shot size or BLAKE3 mismatch" }
+    }
+    let token = FrameToken { opaque: "$win_id:${shot.damage_seq}:${shot.blake3_hex}" }
+    let changed = [Rect { x: r.x, y: r.y, width: r.w, height: r.h } for r in shot.damage_rects]
+    (DesktopFrame { token, width: shot.width, height: shot.height, rgba }, changed)
+}
+
+/// The package grants FFI to bwl, not to local layers. Keep SCM in a scoped worker
+/// with the root's ScmSys grant. Each caller has its own reply channel.
+priv service BleedTransport {
+    fn call(path: str, method: str, params: str) -> jsonrpc.Response fails { DesktopError }
+    fn shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>) fails { DesktopError }
+}
+
+priv linear enum BleedRequest {
+    Call { path: str, method: str, params: str, reply: std.sync.Sink<Result<jsonrpc.Response, DesktopError>> }
+    Shot { path: str, win_id: u64, reply: std.sync.Sink<Result<(DesktopFrame, Vec<Rect>), DesktopError>> }
+}
+
+priv fn serve_bleed_requests(requests: std.sync.Channel<BleedRequest>) needs { std.sys.Net, std.sys.Unix, bwl.ScmSys } {
+    loop {
+        let request = requests.recv() catch { std.sync.ChannelClosed { .. } => return }
+        match move request {
+            .Call { path, method, params, reply } => {
+                let _ = reply.send(try bleed_call(path, method, params))
+                reply.release()
+            }
+            .Shot { path, win_id, reply } => {
+                let _ = reply.send(try bleed_shot(path, win_id))
+                reply.release()
+            }
+        }
+    }
+}
+
+priv layer BleedTransportLive(requests: std.sync.Channel<BleedRequest>): BleedTransport {
+    fn call(path: str, method: str, params: str) -> jsonrpc.Response fails { DesktopError } {
+        let ch = std.sync.Channel.new<Result<jsonrpc.Response, DesktopError>>(1)
+        defer ch.release()
+        submit_bleed(requests, .Call { path: path.clone(), method: method.clone(), params: params.clone(), reply: ch.sink() })?
+        let answer = ch.recv() catch { _ => fail .Io { detail: "bleed transport closed" } }
+        answer?
+    }
+    fn shot(path: str, win_id: u64) -> (DesktopFrame, Vec<Rect>) fails { DesktopError } {
+        let ch = std.sync.Channel.new<Result<(DesktopFrame, Vec<Rect>), DesktopError>>(1)
+        defer ch.release()
+        submit_bleed(requests, .Shot { path: path.clone(), win_id, reply: ch.sink() })?
+        let answer = ch.recv() catch { _ => fail .Io { detail: "bleed transport closed" } }
+        answer?
+    }
+}
+
+priv fn discard_bleed_request(move request: BleedRequest) {
+    match move request {
+        .Call { reply, .. } => reply.release()
+        .Shot { reply, .. } => reply.release()
+    }
+}
+
+priv fn submit_bleed(requests: std.sync.Channel<BleedRequest>, move req: BleedRequest) fails { DesktopError } {
+    match move requests.send(move req) {
+        .Ok(_) => ()
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            discard_bleed_request(move item)
+            fail .Io { detail: "bleed transport unavailable" }
+        }
+    }
+}

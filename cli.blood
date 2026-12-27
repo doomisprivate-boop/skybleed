@@ -22,6 +22,7 @@ pub fn cli_usage() -> str {
 
     SESSION is the desktop to act on. Without any of it, that is the niri session you are in.
       --backend niri [--niri-socket PATH] [--wayland-display NAME|PATH], instead of NIRI_SOCKET and WAYLAND_DISPLAY
+      --backend bleed [--bleed-socket PATH], otherwise BLEED_SOCKET or XDG_RUNTIME_DIR/bleed-ctl.sock
       [--backend argos] --socket PATH, the agent.sock of an argos session
     MODELS is [--model local|small|ultra] [--endpoint URL] [--local-endpoint URL], or --local, which is short for the
     model local at http://127.0.0.1:8712/decisions/v1/systemone unless --local-endpoint tells another place.
@@ -70,6 +71,7 @@ priv const LOCAL_ENDPOINT: str = "http://127.0.0.1:8712/decisions/v1/systemone"
 pub enum BackendChoice {
     /// The `agent.sock` of an argos session.
     Argos { socket: str }
+    Bleed { socket: Option<str> }
     /// A niri session. What is not given comes from `NIRI_SOCKET` and `WAYLAND_DISPLAY`.
     Niri { niri_socket: Option<str>, wayland_display: Option<str> }
 }
@@ -158,8 +160,9 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { ReflexError } {
     if args.is_empty() {
         fail invalid("missing command")
     }
-    let name = args[0].clone()
-    let (options, words) = scan_args(args[1..args.len()])?
+    let (options, operands) = scan_args(args)?
+    let .Some(name) = operands.get_cloned(0) else { fail invalid("missing command") }
+    let words = operands.slice(1, operands.len())
     if !words.is_empty() && !(name is "run" | "do") {
         fail invalid("unexpected argument '${words[0]}'")
     }
@@ -314,7 +317,7 @@ priv fn scan_args(args: [str]) -> (Map<str, str>, Vec<str>) fails { ReflexError 
             }
             "--socket" | "--target" | "--ask-json" | "--steps-json" | "--journal" | "--model" | "--escalate" | "--return-frame"
             | "--endpoint" | "--local-endpoint" | "--reason" | "--path" | "--max-steps" | "--file" | "--code" | "--args" | "--backend" | "--niri-socket"
-            | "--wayland-display" => match given {
+            | "--bleed-socket" | "--wayland-display" => match given {
                 .Some(value) => value.clone()
                 .None => {
                     if i == args.len() {
@@ -351,14 +354,14 @@ priv fn take_target(mut options: Map<str, str>) -> Option<TargetId> {
     if options.remove("--target") is .Some(value) { .Some(TargetId { value: value.clone() }) } else { .None }
 }
 
-/// The session that the options name: argos with a socket, or else niri. Options of the other backend are left, and so
-/// refused.
+/// Leave options of other backends unconsumed so the parser refuses them.
 priv fn take_backend(mut options: Map<str, str>) -> BackendChoice fails { ReflexError } {
-    let name = options.remove("--backend") ?? if options.contains("--socket") { "argos" } else { "niri" }
+    let name = options.remove("--backend") ?? if options.contains("--socket") { "argos" } else if options.contains("--bleed-socket") { "bleed" } else { "niri" }
     match name {
+        "bleed" => .Bleed { socket: optional(mut options, "--bleed-socket")? }
         "argos" => .Argos { socket: required(mut options, "--socket")? }
         "niri" => .Niri { niri_socket: optional(mut options, "--niri-socket")?, wayland_display: optional(mut options, "--wayland-display")? }
-        _ => fail invalid("a backend is argos or niri, not '$name'")
+        _ => fail invalid("a backend is argos, bleed or niri, not '$name'")
     }
 }
 

@@ -1,0 +1,155 @@
+/// Native compositor backend. The World is chosen by the socket, never by a desktop caller.
+namespace skybleed
+
+pub layer Desktop.Bleed(socket_path: str): Desktop needs { BleedTransport } {
+    fn caps() -> DesktopCaps {
+        DesktopCaps { freshness: .Atomic, capture: .WindowBuffer, damage: .CompositorSeq, seat: .PerTarget,
+            popups: .Composited, max_concurrent_targets: 64 }
+    }
+
+    fn targets() -> Vec<TargetInfo> fails { DesktopError } {
+        let windows = bleed_windows(socket_path)?
+        [TargetInfo { id: TargetId { value: "${w.win_id}" }, app_id: w.app_id.clone(), title: w.title.clone(),
+            width: w.rect.w, height: w.rect.h, focused: w.focused } for w in windows]
+    }
+
+    // Window shots already include the composited popup tree.
+    fn capture(target: TargetId, include_popups: bool) -> DesktopFrame fails { DesktopError } {
+        let (frame, _) = BleedTransport.shot(socket_path, bleed_id(target)?)?
+        frame
+    }
+
+    fn settle(target: TargetId, since: FrameToken, quiet_ms: u64, timeout_ms: u64, ignore: Vec<Rect>) -> Settled fails { DesktopError } {
+        let win_id = bleed_id(target)?
+        let since_seq = bleed_seq(win_id, since)?
+        let wait: BleedWait = if quiet_ms == 0 { .WaitDamage { win_id, since_seq, timeout_ms } }
+            else { .WaitIdle { win_id, quiet_ms, timeout_ms } }
+        let result: BleedWaited = bleed_result(BleedTransport.call(socket_path, "wait", std.json.encode(wait))?)?
+        if result.win_id != .Some(win_id) { fail .NotFound { detail: "window $win_id disappeared" } }
+        if result.damage_seq < since_seq { fail .InvalidToken { detail: "future sequence for $win_id" } }
+        if result.damage_seq == since_seq {
+            return Settled { quiet: result.satisfied, token: since.clone(), changed_rects: [] }
+        }
+        // wait gives only the sequence. shot gives the most recent commit, not the entire damage history.
+        let (frame, rects) = BleedTransport.shot(socket_path, win_id)?
+        let seq = bleed_seq(win_id, frame.token)?
+        let overflow = seq != since_seq + 1 || rects.is_empty()
+        let damage: Vec<Rect> = if overflow { [Rect { x: 0, y: 0, width: frame.width, height: frame.height }] } else { rects }
+        let changed = [r for r in damage if !ignore.any(|mask| rect_holds(mask, r))]
+        let ignored = changed.is_empty()
+        Settled { quiet: ignored || (result.satisfied && seq == result.damage_seq), token: frame.token,
+            changed_rects: changed, damage_overflow: overflow, ignored_updates: if ignored { 1 } else { 0 } }
+    }
+
+    fn act(target: TargetId, basis: FrameToken, events: Vec<DesktopEvent>, guard: InputGuard) -> InputOutcome fails { DesktopError } {
+        let win_id = bleed_id(target)?
+        let seq = bleed_seq(win_id, basis)?
+        let window = bleed_window(socket_path, win_id)?
+        let proof: FreshnessProof = if guard is .None { .Unchecked } else { .Atomic }
+        let (steps, starts) = bleed_steps(window.world_id, events)?
+        if steps.is_empty() { return .Applied { applied: 0, proof, now: basis.clone() } }
+        let batch = BleedBatch { world_id: window.world_id, steps, guard_win_id: win_id,
+            guard_rect: bleed_guard(window, guard), expect_seq: if guard is .None { .None } else { .Some(seq) } }
+        let response = BleedTransport.call(socket_path, "input_batch", std.json.encode(batch))?
+        if response.error() is .Some(e) {
+            if e.code == -32004 { return .Locked { applied: 0, reason: e.message.clone() } }
+            if e.code == -32003 || e.code == -32001 || e.message.contains("guard does not match focus") || e.message.contains("no batch target") {
+                return .TargetLost { applied: 0, why: e.message.clone() }
+            }
+            fail bleed_error(e)
+        }
+        let result: BleedApplied = bleed_result(response)?
+        let count = result.applied.to_u64()
+        if count > batch.steps.len() || (!result.aborted && count != batch.steps.len()) {
+            fail .Protocol { detail: "invalid applied count $count for ${batch.steps.len()} steps" }
+        }
+        // A gesture begun counts even when interrupted, just as on Argos. Never replay a partial click.
+        let applied = [start for start in starts if start < count].len()
+        if result.aborted {
+            let why = result.reason ?? "batch aborted"
+            if why is "takeover" | "BlockedByTakeover" || why.contains("has taken over") || why.contains("session locked") {
+                return .Locked { applied, reason: why }
+            }
+            if why is "stale" | "future sequence" | "damage history unavailable" {
+                let (fresh, damage) = BleedTransport.shot(socket_path, win_id)?
+                return .Stale { applied, changed: damage, now: fresh.token }
+            }
+            return .TargetLost { applied, why }
+        }
+        let now = if result.damage_seq == seq { basis.clone() } else {
+            let (fresh, _) = BleedTransport.shot(socket_path, win_id)?
+            fresh.token
+        }
+        .Applied { applied, proof, now }
+    }
+
+    fn handoff(target: TargetId, reason: str) -> bool fails { DesktopError } {
+        let w = bleed_window(socket_path, bleed_id(target)?)?
+        let _ = BleedTransport.call(socket_path, "takeover", "{\"client_id\":${w.client_id}}")?
+        true
+    }
+}
+
+priv fn bleed_id(target: TargetId) -> u64 fails { DesktopError } {
+    let id = std.num.parse_u64(target.value) ?? 0
+    if id == 0 || "$id" != target.value { fail .NotFound { detail: "invalid bleed window '${target.value}'" } }
+    id
+}
+
+priv fn bleed_window(path: str, win_id: u64) -> BleedWindow needs { BleedTransport } fails { DesktopError } {
+    let windows = bleed_windows(path)?
+    for w in windows { if w.win_id == win_id { return w.clone() } }
+    fail .NotFound { detail: "unknown window $win_id" }
+}
+
+priv fn bleed_seq(win_id: u64, token: FrameToken) -> u64 fails { DesktopError } {
+    let parts = token.opaque.split(":")
+    if parts.len() != 3 || parts[0] != "$win_id" || parts[2].len() != 64 { fail .InvalidToken { detail: "expected a frame of $win_id" } }
+    for i in 0..64 {
+        let b = parts[2].byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { fail .InvalidToken { detail: "invalid frame hash" } }
+    }
+    std.num.parse_u64(parts[1]) catch { _ => fail .InvalidToken { detail: "invalid damage sequence" } }
+}
+
+priv fn bleed_guard(window: BleedWindow, guard: InputGuard) -> Option<BleedRect> {
+    if guard is .None { return .None }
+    let whole = BleedRect { x: 0, y: 0, w: window.rect.w, h: window.rect.h }
+    let .Region { rects, .. } = guard else { return .Some(whole) }
+    if rects.is_empty() { return .Some(whole) }
+    let (x, y) = (rects[0].x, rects[0].y)
+    let (right, bottom) = (x.to_i64(), y.to_i64())
+    for r in rects {
+        x = std.num.min(x, r.x)
+        y = std.num.min(y, r.y)
+        right = std.num.max(right, r.x.to_i64() + r.width.to_i64())
+        bottom = std.num.max(bottom, r.y.to_i64() + r.height.to_i64())
+    }
+    let (width, height) = (right - x.to_i64(), bottom - y.to_i64())
+    if width > std.u32.MAX.to_i64() || height > std.u32.MAX.to_i64() { return .Some(whole) }
+    .Some(BleedRect { x, y, w: width.to_u32(), h: height.to_u32() })
+}
+
+/// Reuse the evdev expansion shared by the virtual devices. The compositor owns its modifier
+/// state and accepts UTF-8 directly. Keep each event's first step for partial batch accounting.
+priv fn bleed_steps(world_id: u64, events: Vec<DesktopEvent>) -> (Vec<BleedStep>, Vec<u64>) fails { DesktopError } {
+    let steps: Vec<BleedStep> = []
+    let starts: Vec<u64> = []
+    for event in events {
+        starts.push(steps.len())
+        if event is .Type { text, .. } { steps.push(.Text { world_id, text: text.clone() }); continue }
+        let parts = device_moves([event.clone()]) catch { e => fail niri_failed(e) }
+        for part in parts {
+            for m in part.moves {
+                match m {
+                    .Point { x, y } => steps.push(.PointerMotion { world_id, x, y })
+                    .Button { code, pressed } => steps.push(.PointerButton { world_id, button: code, pressed })
+                    .Key { code, pressed } => steps.push(.Key { world_id, keycode: code, pressed })
+                    .Mods { .. } => ()
+                    .Wheel { .. } => fail .Unsupported { detail: "bleed input_batch has no pointer axis event" }
+                }
+            }
+        }
+    }
+    (steps, starts)
+}

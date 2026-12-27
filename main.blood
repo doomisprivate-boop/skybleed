@@ -1,4 +1,4 @@
-/// The `skybleed` program: looks at the windows of a niri or an argos session, takes planned steps in them, goes for a goal
+/// The `skybleed` program: looks at the windows of a niri, bleed or argos session, takes planned steps in them, goes for a goal
 /// there, runs scripts, or serves that to MCP clients.
 namespace skybleed
 
@@ -48,6 +48,10 @@ pub fn main() -> u8
         Decider.Tiered(access.local_endpoint, api_key, access.endpoint)
     } {
         match backend {
+            .Bleed { socket } => {
+                let path = bleed_socket(socket) catch { e => return report_failure(.Desktop { err: e }) }
+                run_bleed_command(path, command)
+            }
             .Argos { socket } => match move (try ArgosLink.open(socket)) {
                 .Ok(link) => provide { ArgosTransport.Live(move link), DesktopArgos } { run_command(command) }
                 .Err(e) => report_failure(.Desktop { err: desktop_failed(e) })
@@ -164,5 +168,19 @@ priv fn print_out(text: str, status: u8) -> u8 needs { std.sys.Stdio } {
             std.sys.Stdio.eprintln("skybleed: cannot write to standard output: ${e.kind.message()}")
             EXIT_FAILURE
         }
+    }
+}
+
+priv fn run_bleed_command(path: str, command: CliCommand) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, bwl.ScmSys, Decider, std.tasks.Tasks }
+{
+    let requests = std.sync.Channel.new<BleedRequest>(1)
+    defer requests.close_drain({ move item => discard_bleed_request(move item) })
+    scope {
+        let worker = fork { serve_bleed_requests(requests) }
+        let status = provide { BleedTransportLive(requests), Desktop.Bleed(path) } { run_command(command) }
+        requests.close()
+        worker.join_ok()
+        status
     }
 }

@@ -16,6 +16,8 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
     let cases: Vec<(Vec<str>, BackendChoice)> = [
         ([], this_niri()),
         (["--backend", "niri"], this_niri()),
+        (["--backend", "bleed"], .Bleed { socket: .None }),
+        (["--bleed-socket=/b"], .Bleed { socket: .Some("/b") }),
         (["--niri-socket", "/n", "--wayland-display=wayland-7"], .Niri { niri_socket: .Some("/n"), wayland_display: .Some("wayland-7") }),
         (["--socket", "/s"], argos_at("/s")),
         (["--backend=argos", "--socket", "/s"], argos_at("/s")),
@@ -36,6 +38,7 @@ test "cli: the backend is the one named, or argos with a socket, or else niri" {
     }
     let wrong: Vec<Vec<str>> = [
         ["--backend", "sway"], ["--backend", "argos"], ["--backend", "niri", "--socket", "/s"], ["--socket", "/s", "--niri-socket", "/n"],
+        ["--backend", "bleed", "--socket", "/s"], ["--backend=niri", "--bleed-socket=/b"], ["--bleed-socket="],
         ["--socket", ""], ["--niri-socket", ""], ["--wayland-display"],
     ]
     for options in wrong {
@@ -343,4 +346,16 @@ test "cli: journal tells how the runs in it ended" {
         std.sys.write_text("/j", "nonsense\n")?
         assert (try journal_summary("/j")) is .Err(.Journal { err: .Decode { line: 1, .. } })
     }
+}
+
+test "cli: bleed session can precede command and resolves explicit, environment and runtime sockets" {
+    assert parse_cli_args(["--backend", "bleed", "--bleed-socket", "/b", "conformance"])? ==
+        .Conformance { backend: .Bleed { socket: .Some("/b") }, target: .None }
+    let env = std.sys.EnvMap.from([("BLEED_SOCKET", "/env"), ("XDG_RUNTIME_DIR", "/run")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert bleed_socket(.Some("/explicit"))? == "/explicit"
+        assert bleed_socket(.None)? == "/env"
+    }
+    let runtime = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/run")])?
+    provide { std.sys.Env.Fixed(move runtime) } { assert bleed_socket(.None)? == "/run/bleed-ctl.sock" }
 }
