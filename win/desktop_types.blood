@@ -188,13 +188,6 @@ priv fn rects_meet(a: Rect, b: Rect) -> bool {
         && b.y.to_i64() < a.y.to_i64() + a.height.to_i64()
 }
 
-priv fn rect_holds(outer: Rect, inner: Rect) -> bool {
-    outer.x <= inner.x
-        && outer.y <= inner.y
-        && inner.x.to_i64() + inner.width.to_i64() <= outer.x.to_i64() + outer.width.to_i64()
-        && inner.y.to_i64() + inner.height.to_i64() <= outer.y.to_i64() + outer.height.to_i64()
-}
-
 priv fn ascii_lower(text: str) -> str {
     let bytes = std.bytes.Bytes.new()
     for i in 0..text.len() { bytes.push_byte(lower_byte(text.byte(i))) }

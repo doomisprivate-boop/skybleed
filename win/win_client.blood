@@ -11,6 +11,8 @@ priv const WIN_ERR_INVALID: i32 = -3
 priv const MAX_MONITORS: u32 = 32
 priv const MAX_WINDOWS: u32 = 512
 priv const MAX_DIRTY_RECTS: u32 = 64
+priv const MAX_CAPTURE_DIM: u32 = 32_768
+priv const MAX_CLICKS: u32 = 10
 
 priv const WIN_BTN_LEFT: u32 = 0
 priv const WIN_BTN_RIGHT: u32 = 1
@@ -66,6 +68,7 @@ pub extern service WinDesktopSys {
     fn list_monitors(@ptr mut out: [WinMonitorRaw], cap: u32) -> i32 = "win_desktop_list_monitors"
     fn list_windows(@ptr mut out: [WinWindowRaw], cap: u32) -> i32 = "win_desktop_list_windows"
     fn focus_window(hwnd: u64) -> i32 = "win_desktop_focus_window"
+    fn get_window_rect(hwnd: u64, mut x: i32, mut y: i32, mut w: u32, mut h: u32, mut focused: u32) -> i32 = "win_desktop_get_window_rect"
     fn capture_rect_ex(
         x: i32,
         y: i32,
@@ -154,9 +157,19 @@ pub layer WinTransport.Live(): WinTransport needs { WinDesktopSys, std.sys.Clock
         }
     }
 
+    fn window_rect(hwnd: u64) -> WinWindowBounds fails { WinClientError } {
+        let (x, y): (i32, i32) = (0, 0)
+        let (w, h, focused): (u32, u32, u32) = (0, 0, 0)
+        let rc = WinDesktopSys.get_window_rect(hwnd, mut x, mut y, mut w, mut h, mut focused)
+        if rc != WIN_OK {
+            fail win_sys_err("query window $hwnd", rc)
+        }
+        WinWindowBounds { x, y, width: w, height: h, focused: focused != 0 }
+    }
+
     fn capture_rect(x: i32, y: i32, width: u32, height: u32) -> WinCapture fails { WinClientError } {
-        if width == 0 || height == 0 {
-            fail .Protocol { detail: "cannot capture empty rect ${width}x$height" }
+        if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+            fail .Protocol { detail: "invalid capture rect ${width}x$height" }
         }
         let len = width.to_u64() * height.to_u64() * 4
         let rgba = Vec.filled<u8>(len, 0)
@@ -181,10 +194,12 @@ pub layer WinTransport.Live(): WinTransport needs { WinDesktopSys, std.sys.Clock
     }
 
     fn send_events(origin_x: i32, origin_y: i32, width: u32, height: u32, events: Vec<DesktopEvent>) fails { WinClientError } {
-        if width == 0 || height == 0 {
-            fail .Protocol { detail: "input for empty frame ${width}x$height" }
+        if width == 0 || height == 0 || width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+            fail .Protocol { detail: "input for invalid frame ${width}x$height" }
         }
         let parts = win_event_parts(origin_x, origin_y, width, height, events)?
+        let held_buttons: Vec<(i32, i32, u32)> = []
+        let held_keys: Vec<(u16, bool)> = []
         for part in parts {
             if part.pause_ns > 0 {
                 std.sys.Clock.sleep(std.time.Duration { ns: part.pause_ns })
@@ -192,19 +207,53 @@ pub layer WinTransport.Live(): WinTransport needs { WinDesktopSys, std.sys.Clock
             for step in part.steps {
                 let rc: i32 = match step {
                     .Move { sx, sy } => WinDesktopSys.mouse_move(sx, sy)
-                    .Button { sx, sy, button, down } => WinDesktopSys.mouse_button(sx, sy, button, if down { 1 } else { 0 })
+                    .Button { sx, sy, button, down } => {
+                        let r = WinDesktopSys.mouse_button(sx, sy, button, if down { 1 } else { 0 })
+                        if r == WIN_OK {
+                            if down {
+                                held_buttons.push((sx, sy, button))
+                            } else {
+                                held_buttons.retain { b => b.2 != button }
+                            }
+                        }
+                        r
+                    }
                     .Scroll { sx, sy, dx_delta, dy_delta } => WinDesktopSys.mouse_scroll(sx, sy, dx_delta, dy_delta)
-                    .Key { vk, extended, down } => WinDesktopSys.send_key(vk, if extended { 1 } else { 0 }, if down { 1 } else { 0 })
+                    .Key { vk, extended, down } => {
+                        let r = WinDesktopSys.send_key(vk, if extended { 1 } else { 0 }, if down { 1 } else { 0 })
+                        if r == WIN_OK {
+                            if down {
+                                held_keys.push((vk, extended))
+                            } else {
+                                held_keys.retain { k => k.0 != vk }
+                            }
+                        }
+                        r
+                    }
                     .TypeUtf8 { text } => {
                         let bytes = std.bytes.of_str(text)
                         WinDesktopSys.type_utf8(bytes.view_of())
                     }
                 }
                 if rc != WIN_OK {
+                    release_held_inputs(held_buttons, held_keys)
                     fail win_sys_err("send input", rc)
                 }
             }
         }
+    }
+}
+
+priv fn release_held_inputs(held_buttons: Vec<(i32, i32, u32)>, held_keys: Vec<(u16, bool)>) needs { WinDesktopSys } {
+    let mut_btns = held_buttons.clone()
+    mut_btns.reverse()
+    for (sx, sy, button) in mut_btns {
+        let _ = WinDesktopSys.mouse_button(sx, sy, button, 0)
+    }
+    let mut_keys = held_keys.clone()
+    mut_keys.reverse()
+    for (vk, extended) in mut_keys {
+        let _ = WinDesktopSys.send_key(vk, if extended { 1 } else { 0 }, 0)
     }
 }
 
@@ -304,6 +353,9 @@ priv fn win_event_parts(origin_x: i32, origin_y: i32, width: u32, height: u32, e
         }
         match event {
             .Click { x, y, button, clicks } => {
+                if clicks == 0 || clicks > MAX_CLICKS {
+                    fail .Protocol { detail: "click count must be in 1..=$MAX_CLICKS, got $clicks" }
+                }
                 let code = win_button_code(button)?
                 let (sx, sy) = frame_to_screen(origin_x, origin_y, width, height, x, y)?
                 part.push(.Move { sx, sy })
@@ -327,7 +379,6 @@ priv fn win_event_parts(origin_x: i32, origin_y: i32, width: u32, height: u32, e
                     part.push(.Move { sx: mx, sy: my })
                 }
                 parts.push(WinInputPart { pause_ns, steps: std.mem.take(mut part) })
-                pause_ns = 0
                 part.push(.Button { sx: sx2, sy: sy2, button: code, down: false })
             }
             .Path { points, button, duration_ms } => {

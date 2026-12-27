@@ -53,11 +53,22 @@ pub enum WinClientError {
     NotFound { detail: str }
 }
 
+/// Live window bounds and foreground state returned by `WinTransport.window_rect`.
+@derive(Copy, std.Eq, std.Show)
+pub struct WinWindowBounds {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub focused: bool
+}
+
 /// Direct Win32 capture and input wire boundary backing `DesktopWin`.
 pub service WinTransport {
     fn list_monitors() -> Vec<WinMonitorInfo> fails { WinClientError }
     fn list_windows() -> Vec<WinWindowInfo> fails { WinClientError }
     fn focus_window(hwnd: u64) fails { WinClientError }
+    fn window_rect(hwnd: u64) -> WinWindowBounds fails { WinClientError }
     fn capture_rect(x: i32, y: i32, width: u32, height: u32) -> WinCapture fails { WinClientError }
     fn send_events(origin_x: i32, origin_y: i32, width: u32, height: u32, events: Vec<DesktopEvent>) fails { WinClientError }
 }

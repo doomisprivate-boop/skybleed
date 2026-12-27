@@ -4,7 +4,12 @@ Package {
     name: "skybleed_win"
     entry: "skybleed_win.main"
     src: "."
-    deps: []
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
     test_deps: []
     ffi: Ffi {
         symbols: ["win_desktop_*"]
